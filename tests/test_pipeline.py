@@ -1,5 +1,6 @@
 """CPU integration across CLI boundaries. Only generation and model loading are scripted."""
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 import torch
@@ -156,6 +157,19 @@ def test_incompatible_caches_rejected_before_loading(pipeline, cfg):
     with pytest.raises(ValueError, match="Incompatible"):
         run(*collect)
     assert out.read_bytes() == before and len(loads) == 4
+
+
+def test_table_in_symlinked_directory_loads_cached_tensors(pipeline, tmp_path):
+    features = pipeline[3]
+    target = tmp_path / "nested" / "tables"
+    target.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    table = alias / "candidates.jsonl"
+    run("candidate-table", "--rollouts", features, "--out", table)
+    assert all(not Path(row["tensor_file"]).is_absolute() for row in read_jsonl(table))
+    rows, full = load_table(table)
+    assert len(rows) == 20 and len(full) == 11
 
 
 def test_tensor_and_label_misalignment_rejected(pipeline):

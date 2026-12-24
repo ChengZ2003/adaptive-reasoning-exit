@@ -107,9 +107,11 @@ def write_table(rollouts, source_path, table_path):
     if not questions or Path(source_path).resolve() == Path(table_path).resolve():
         raise ValueError("Provide nonempty features and a distinct candidate table path")
     rows = candidate_rows(questions.values())
+    # Resolve directory aliases (e.g. macOS /var -> /private/var) before counting "..".
+    source_dir = Path(source_path).parent.resolve()
+    table_dir = Path(table_path).parent.resolve()
     for row in rows:
-        tensor = Path(source_path).parent / row["tensor_file"]
-        row["tensor_file"] = os.path.relpath(tensor, Path(table_path).parent)
+        row["tensor_file"] = os.path.relpath(source_dir / row["tensor_file"], table_dir)
     # Also retain questions with zero candidates for inner calibration denominators.
     meta = {qid: dict(full_correct=r["full_correct"], cache_key=r["cache_key"],
                       count=len(r["candidates"])) for qid, r in questions.items()}
