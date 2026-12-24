@@ -20,6 +20,7 @@ def checked_candidates(row):
     labels = _indexed(row["forced_answers"])
     times = [p["token_index"] for p in points.values()]
     if (points.keys() != labels.keys() or len(set(times)) != len(times)
+            or any(type(x.get("correct")) is not bool for x in labels.values())
             or any(not 0 < t <= row["reasoning_token_count"] for t in times)
             or any(labels[c]["token_index"] != p["token_index"] for c, p in points.items())):
         raise ValueError(f"Candidate/label misalignment for {row['question_id']}")
@@ -103,6 +104,8 @@ def candidate_rows(rollouts):
 
 def write_table(rollouts, source_path, table_path):
     questions = unique_rows(rollouts)
+    if not questions or Path(source_path).resolve() == Path(table_path).resolve():
+        raise ValueError("Provide nonempty features and a distinct candidate table path")
     rows = candidate_rows(questions.values())
     for row in rows:
         tensor = Path(source_path).parent / row["tensor_file"]
@@ -111,7 +114,8 @@ def write_table(rollouts, source_path, table_path):
     meta = {qid: dict(full_correct=r["full_correct"], cache_key=r["cache_key"],
                       count=len(r["candidates"])) for qid, r in questions.items()}
     write_jsonl(table_path, rows)
-    write_json(str(table_path) + ".questions.json", {"questions": meta, "table_hash": table_hash(rows)})
+    write_json(str(table_path) + ".questions.json",
+               {"questions": meta, "table_hash": table_hash(rows), "questions_hash": config_hash(meta)})
 
 
 def table_hash(rows):
@@ -124,6 +128,8 @@ def load_table(table_path):
     if not rows or not meta or meta["table_hash"] != table_hash(rows):
         raise ValueError("Empty or changed candidate table. Rebuild from extract-features output.")
     questions = meta["questions"]
+    if meta["questions_hash"] != config_hash(questions):
+        raise ValueError("Changed question manifest")
     grouped = defaultdict(list)
     for row in rows:
         grouped[row["question_id"]].append(row)

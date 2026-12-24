@@ -84,3 +84,20 @@ def test_probe_json_roundtrip():
     probe = LinearProbe().fit([[0.0], [1.0], [2.0]], [0, 1, 1])
     restored = load_probe(probe.state_dict())
     assert restored.predict_proba([[0.5]]) == probe.predict_proba([[0.5]])
+
+
+def test_mlp_early_stops_and_scaler_excludes_validation_rows():
+    cfg = ProbeConfig(epochs=15, patience=2, learning_rate=.05, seed=11)
+    x, y = np.array([[-1.], [1.]], dtype=np.float32), np.array([0, 1])
+    validation = (x + np.array([[0.], [1.]]), 1 - y)
+    net = MLPProbe(cfg).fit(x, y, validation)
+    assert net.state["mean"] == [0.]
+    assert net.state["best_epoch"] < cfg.epochs
+    assert net.predict_proba(x) == MLPProbe(cfg).fit(x, y, validation).predict_proba(x)
+
+
+def test_single_class_metrics_are_explicit():
+    rows = [dict(row, label=0) for row in toy_rows()]
+    _, metrics = train_oof(rows, "linear", ProbeConfig(), {str(i): True for i in range(10)})
+    assert metrics["auc"] is None and not metrics["auc_defined"]
+    assert all(info["single_class_constant"] == 0 for info in metrics["fold_thresholds"])

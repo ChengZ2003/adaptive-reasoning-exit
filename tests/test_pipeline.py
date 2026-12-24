@@ -1,7 +1,5 @@
 """CPU integration across CLI boundaries. Only generation and model loading are scripted."""
 from copy import deepcopy
-import json
-from pathlib import Path
 
 import pytest
 import torch

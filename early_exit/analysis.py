@@ -79,9 +79,10 @@ def align_predictions(rollouts, predictions):
         qid, cid = pred["question_id"], pred["candidate_id"]
         key = (qid, cid)
         fold, threshold = pred["fold"], pred["threshold"]
-        if (key in lookup or qid not in questions or fold != folds.setdefault(qid, fold)
-                or threshold != thresholds.setdefault(fold, threshold)
-                or not isinstance(fold, int) or fold < 0 or not 0 <= pred["probability"] <= 1
+        if (key in lookup or qid not in questions or type(fold) is not int or fold < 0
+                or type(cid) is not int or type(pred["token_index"]) is not int
+                or fold != folds.setdefault(qid, fold) or threshold != thresholds.setdefault(fold, threshold)
+                or not 0 <= pred["probability"] <= 1
                 or not 0 <= threshold <= math.nextafter(1., math.inf)):
             raise ValueError(f"Duplicate or inconsistent prediction for {key}")
         lookup[key] = pred
@@ -115,6 +116,8 @@ def replay_policy(pairs, threshold=None):
 
 
 def compare_policies(rollouts, predictions, threshold=None):
+    if not rollouts:
+        raise ValueError("Empty evaluation set")
     choices = {"full_reasoning": {r["question_id"]: None for r in rollouts}}
     for b in BUDGETS:
         choices[f"fixed_{b}"] = {r["question_id"]: fixed_budget_choice(r, b) for r in rollouts}
@@ -128,6 +131,7 @@ def compare_policies(rollouts, predictions, threshold=None):
         stats = summarize_policy(rollouts, name, decisions)
         if name in predictions:
             stats["threshold"] = threshold if threshold is not None else "per_fold"
+            stats["fold_thresholds"] = {p["fold"]: p["threshold"] for p in predictions[name]}
         results.append(stats)
     return results
 

@@ -17,6 +17,7 @@ def test_nested_box_and_strict_math():
     assert answers_equal(r"\frac{\sqrt{3}}{2}", r"\sqrt{3}/2")
     assert answers_equal(r"\frac{1}{2}", "0.5")
     assert not answers_equal("x+1", "x-1")
+    assert not answers_equal("2m", "2")
     assert not answers_equal("", "")
 
 

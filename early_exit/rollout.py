@@ -38,7 +38,8 @@ def _generate_batch(model, tok, prompts, cfg, forced=False):
     if eos is None:
         eos = tok.eos_token_id
     sample = g.temperature > 0 and not forced
-    options = dict(temperature=g.temperature, top_p=g.top_p, top_k=0) if sample else {}
+    # The published generation config enables sampling. Reset its warpers for greedy runs.
+    options = dict(temperature=g.temperature, top_p=g.top_p, top_k=0) if sample else dict(temperature=1., top_p=1.)
     sequences = model.generate(input_ids=inputs, attention_mask=mask, do_sample=sample,
                                max_new_tokens=limit, pad_token_id=pad, eos_token_id=eos,
                                return_dict_in_generate=False, output_scores=False, **options)
@@ -56,8 +57,9 @@ def _assemble_rollout(item, prompt, ids, result, tok, cfg):
     final_ids = body[boundary + 1:]
     final = _decode(tok, final_ids)
     raw = str(item["answer"])
-    reference = extract_reference_answer(str(item.get("standard_answer", raw)))
     dataset = item.get("dataset", "gsm8k")
+    reference = extract_reference_answer(raw if dataset.lower().startswith("gsm")
+                                         else str(item.get("standard_answer", raw)))
     truncated = reason == "max_new_tokens"
     answer, status = grade(final, reference, dataset, truncated, cfg.answer_tolerance)
     candidates = find_candidates(reasoning, tok, token_ids=body[:boundary], **asdict(cfg.candidates))
@@ -126,8 +128,15 @@ def collect_jsonl(input_path, out_path, cfg: ExperimentConfig, limit=None, resum
     for start in range(0, len(pending), g.batch_size):
         batch = pending[start:start + g.batch_size]
         prompts = [build_prompt(item["question"], tok, cfg) for item in batch]
-        set_seed((g.seed + int(config_hash([i["question_id"] for i in batch]), 16)) % 2**32)
-        generated = _generate_batch(model, tok, [ids for _, ids in prompts], cfg)
+        if g.temperature > 0:
+            # HF samples from a shared generator. Per-question seeds survive partial
+            # batches and resuming a larger data subset from a smaller pilot.
+            generated = []
+            for item, (_, ids) in zip(batch, prompts, strict=True):
+                set_seed((g.seed + int(config_hash(item["question_id"]), 16)) % 2**32)
+                generated.extend(_generate_batch(model, tok, [ids], cfg))
+        else:
+            generated = _generate_batch(model, tok, [ids for _, ids in prompts], cfg)
         rows = [_assemble_rollout(item, prompt, ids, result, tok, cfg)
                 for item, (prompt, ids), result in zip(batch, prompts, generated, strict=True)]
         _force_batch(rows, model, tok, cfg)

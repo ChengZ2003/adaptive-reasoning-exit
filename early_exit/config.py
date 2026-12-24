@@ -65,7 +65,7 @@ class ExperimentConfig:
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     candidates: CandidateConfig = field(default_factory=CandidateConfig)
     probe: ProbeConfig = field(default_factory=ProbeConfig)
-    prompt: str = "Solve the problem step by step and put your final answer in \\boxed{{}}.\n\n{question}"
+    prompt: str = "Solve the problem step by step and put your final answer in \\boxed{}.\n\n{question}"
     forced_exit_suffix: str = "\n</think>\n\nTherefore, the final answer is \\boxed{"
     answer_tolerance: float = 1e-6
     version: str = "rollout-v2"

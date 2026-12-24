@@ -49,7 +49,7 @@ def find_candidates(text, tokenizer=None, cues=CUES, min_gap_tokens=96, max_cand
         slot = len(selected)
         start = earliest_tokens[slot] if slot < len(earliest_tokens) else 0
         if t >= max(min_start_tokens, start) and (not selected or t - last >= min_gap_tokens):
-            for match in pattern.finditer(observed, max(0, len(tail) - window)):
+            for match in pattern.finditer(observed):
                 if match.end() <= len(tail):
                     continue
                 cue = match.group()

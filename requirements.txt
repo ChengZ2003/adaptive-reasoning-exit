@@ -1,6 +1,7 @@
 # Python 3.11, CPU tests or a single CUDA device
 torch>=2.6
-transformers>=4.51,<5
+transformers>=4.57,<5
+tokenizers>=0.22.2,<0.23
 datasets>=2.18
 numpy>=1.24
 scikit-learn>=1.3

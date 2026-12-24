@@ -3,7 +3,9 @@ from .config import ExperimentConfig
 
 
 def build_prompt(question, tokenizer, cfg: ExperimentConfig):
-    messages = [{"role": "user", "content": cfg.prompt.format(question=question)}]
+    if "{question}" not in cfg.prompt:
+        raise ValueError("Prompt must include {question}")
+    messages = [{"role": "user", "content": cfg.prompt.replace("{question}", question)}]
     rendered = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     if not rendered.rstrip().endswith("<think>"):
         raise ValueError("Expected a DeepSeek-R1 generation template ending in <think>")

@@ -97,3 +97,31 @@ def test_forward_matches_prefix_next_token(tiny):
         torch.testing.assert_close(vectors[k].float(), target, atol=1e-3, rtol=1e-3)
         expected = torch.distributions.Categorical(logits=ref.logits[0, -1]).entropy()
         assert entropy[k] == pytest.approx(expected.item(), abs=2e-6)
+
+
+def test_real_tiny_generate_batch_matches_single_and_seeded_resume(tmp_path, cfg, tok, tiny, monkeypatch):
+    # Use actual transformers.generate, with the CPU random Qwen2 fixture.
+    cfg.generation.max_new_tokens = 6
+    cfg.generation.exit_max_new_tokens = 3
+    prompts = [build_prompt(q, tok, cfg)[1] for q in ("?", "A longer question?")]
+    batch = _generate_batch(tiny, tok, prompts, cfg)
+    assert batch == [_generate_batch(tiny, tok, [p], cfg)[0] for p in prompts]
+    cfg.generation.temperature = .6
+    monkeypatch.setattr("early_exit.rollout.load_causal_lm", lambda g: (tok, tiny))
+    source, first, resumed = [tmp_path / f"{name}.jsonl" for name in ("source", "first", "resumed")]
+    write_jsonl(source, [ITEM, dict(ITEM, question_id="g1", question="longer")])
+    collect_jsonl(source, first, cfg)
+    collect_jsonl(source, resumed, cfg, limit=1)
+    collect_jsonl(source, resumed, cfg)
+    assert list(read_jsonl(first)) == list(read_jsonl(resumed))
+
+
+def test_truncated_forced_not_counted_correct(tok, cfg, scripted):
+    prompt, ids = build_prompt("?", tok, cfg)
+    output = tok.encode(r"Wait</think>\boxed{72}") + [tok.eos_token_id]
+    row = _assemble_rollout(ITEM, prompt, ids, (output, "eos"), tok, cfg)
+    cfg.generation.exit_max_new_tokens = 2
+    _force_batch([row], scripted, tok, cfg)
+    item = row["forced_answers"][0]
+    assert item["truncated"] and not item["correct"] and item["status"] == "truncated"
+    assert item["generated_length"] == 2 and item["answer_text"] == "71"

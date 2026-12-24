@@ -1,6 +1,6 @@
 """Grade only the answer region, with explicit failures and no eval of model text."""
+from dataclasses import replace
 from fractions import Fraction
-import math
 import re
 
 _HASH = re.compile(r"####[ \t]*([^\n]+)")
@@ -45,11 +45,12 @@ def extract_reference_answer(text):
     return extract_final_answer(matches[-1] if matches else text)
 
 
-def _numeric(value):
+def _numeric(value, allow_units):
     value = value.replace(r"\,", " ").replace(r"\$", "").strip()
-    value = re.sub(r"\\(?:text|mathrm)\{([^{}]*)\}", r" \1", value)
     value = re.sub(r"^([-+]?)\s*[$£€]\s*", r"\1", value)
-    value = re.sub(rf"\s*{_UNITS}(?:\^?[23])?$", "", value, flags=re.I).strip()
+    if allow_units or r"\text{" in value or r"\mathrm{" in value:
+        value = re.sub(r"\\(?:text|mathrm)\{([^{}]*)\}", r" \1", value).strip()
+        value = re.sub(rf"\s*{_UNITS}(?:\^?[23])?$", "", value, flags=re.I).strip()
     value = re.sub(r"^([+-]?)\\[dt]?frac\{([+-]?\d+)\}\{(\d+)\}$", r"\1\2/\3", value)
     match = re.fullmatch(rf"({_NUMBER})(?:\s*/\s*({_NUMBER}))?\s*(%?)", value)
     if not match:
@@ -66,15 +67,20 @@ def _compare(prediction, reference, tolerance, dataset):
     p, r = normalize_answer(prediction), normalize_answer(reference)
     if not p or not r:
         return None
-    left, right = _numeric(p), _numeric(r)
+    gsm = dataset.lower().startswith("gsm")
+    left, right = _numeric(p, gsm), _numeric(r, gsm)
     if left is not None and right is not None:
-        return math.isclose(left, right, abs_tol=tolerance, rel_tol=0.0)
-    if dataset.lower().startswith("gsm"):
+        return abs(left - right) <= tolerance
+    if gsm:
         return None
     from math_verify import LatexExtractionConfig, parse, verify
 
+    # A bare symbol such as m in 2m may be an algebraic variable.
+    config = LatexExtractionConfig()
+    config = replace(config, normalization_config=replace(config.normalization_config, units=False))
+
     def expression(value):
-        return parse("$" + value + "$", extraction_config=[LatexExtractionConfig()],
+        return parse("$" + value + "$", extraction_config=[config],
                      fallback_mode="no_fallback")
 
     gold, predicted = expression(r), expression(p)

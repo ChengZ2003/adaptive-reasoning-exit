@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import tempfile
-from typing import Any, Iterable, Iterator, Optional, Union, List, Dict
+from typing import Any, Iterable, Iterator, Union
 
 
 def atomic_write_text(path: Union[str, Path], text: str) -> None:
@@ -69,15 +69,11 @@ def config_hash(config: Any) -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
-def existing_ids(path: Union[str, Path], key: str = "question_id") -> set[str]:
-    return {str(row[key]) for row in read_jsonl(path) if key in row}
-
-
 def unique_rows(rows, key="question_id"):
     result = {}
     for row in rows:
         value = str(row[key])
-        if not value or value in result:
+        if row[key] is None or not value or value in result:
             raise ValueError(f"Missing or duplicate {key}: {value}")
         result[value] = row
     return result

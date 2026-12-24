@@ -154,13 +154,13 @@ def _folds(rows, full, cfg):
         rng.shuffle(group)
     for fold in range(cfg.n_splits):
         calibration, test = set(), set()
-        for group in groups:
+        for group_index, group in enumerate(groups):
             held_out = set(group[fold::cfg.n_splits])
             test.update(held_out)
             pool = [qid for qid in group if qid not in held_out]
             rng.shuffle(pool)
             size = round(len(pool) * cfg.inner_val_fraction)
-            if group is groups[0]:
+            if group_index == 0:
                 if len(pool) < 2:
                     raise ValueError("Need disjoint train and inner validation questions")
                 size = min(len(pool) - 1, max(1, size))
