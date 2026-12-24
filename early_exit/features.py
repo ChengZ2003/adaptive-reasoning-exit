@@ -1,108 +1,160 @@
-"""Decoupled hidden-state extraction over cached generation token IDs."""
-from __future__ import annotations
-
+"""One unpadded forward per trajectory, with keyed float16 tensors on disk."""
+from collections import defaultdict
+import math
+import os
 from pathlib import Path
-from typing import Any, Optional, Union, List, Dict
-import time
 
-from .io import append_jsonl, existing_ids, read_jsonl
+import torch
+
+from .config import DEPTHS
+from .io import append_jsonl, config_hash, pending_rows, read_json, read_jsonl, unique_rows, write_json, write_jsonl
 from .modeling import extract_forward_features, load_causal_lm
 
 
-def extract_row_features(row: dict[str, Any], tokenizer: Any, model: Any, binary_cache_dir: Optional[Union[str, Path]] = None) -> dict[str, Any]:
-    """Add candidate hidden states to one cached rollout without regenerating text.
+def _indexed(items):
+    return unique_rows(items, "candidate_id")
 
-    ``prompt_token_ids`` and ``generated_token_ids`` are the IDs used by generation.
-    If an old cache lacks the prompt IDs, tokenization is used as a compatibility
-    fallback and the resulting row records that fact.
-    """
-    import torch
 
-    prompt_ids = row.get("prompt_token_ids")
-    fallback = prompt_ids is None
-    if prompt_ids is None:
-        encoded = tokenizer(row.get("prompt", ""), return_tensors="pt", padding=True)
-        prompt_ids = encoded["input_ids"][0].detach().cpu().tolist()
-    prompt_ids = [int(x) for x in (prompt_ids or [])]
-    generated_ids = [int(x) for x in row.get("generated_token_ids", [])]
-    # Preserve the tokenizer's dtype where possible. CPU fixture paths use int64.
-    input_ids = torch.tensor([list(map(int, prompt_ids)) + generated_ids], dtype=torch.long)
-    attention_mask = torch.ones_like(input_ids)
-    prompt_count = len(prompt_ids)
-    if not prompt_ids:
-        raise ValueError(f"Rollout {row.get('question_id')} has no prompt token IDs")
-    candidates = row.get("candidates", [])
-    positions = [
-        min(input_ids.shape[1] - 1, prompt_count + max(1, int(item.get("token_index", 1))) - 1)
-        for item in candidates
+def checked_candidates(row):
+    points = _indexed(row["candidates"])
+    labels = _indexed(row["forced_answers"])
+    times = [p["token_index"] for p in points.values()]
+    if (points.keys() != labels.keys() or len(set(times)) != len(times)
+            or any(not 0 < t <= row["reasoning_token_count"] for t in times)
+            or any(labels[c]["token_index"] != p["token_index"] for c, p in points.items())):
+        raise ValueError(f"Candidate/label misalignment for {row['question_id']}")
+    return sorted(labels.values(), key=lambda x: x["token_index"])
+
+
+def extract_row_features(row, model, path, key):
+    prompt, generated = row["prompt_token_ids"], row["generated_token_ids"]
+    if not prompt or len(prompt) != row["prompt_token_count"] or len(generated) != row["generated_length"]:
+        raise ValueError("Invalid original token IDs")
+    labels = checked_candidates(row)
+    result = dict(row, cache_key=key, candidate_features=[])
+    if not labels:
+        return result
+    positions = [len(prompt) + item["token_index"] - 1 for item in labels]
+    vectors, entropy = extract_forward_features(model, prompt + generated, positions)
+    if not torch.isfinite(vectors).all() or not all(map(math.isfinite, entropy)):
+        raise ValueError("Nonfinite extracted features")
+    ids = [item["candidate_id"] for item in labels]
+    result["candidate_features"] = [
+        dict(candidate_id=cid, absolute_position=pos, entropy=h)
+        for cid, pos, h in zip(ids, positions, entropy, strict=True)
     ]
-    forward = extract_forward_features(
-        model, input_ids, attention_mask,
-        positions=positions + [input_ids.shape[1] - 1],
-    )
-    entropies = row.get("entropy", [])
-    row = dict(row)
-    row["prompt_token_ids"] = list(map(int, prompt_ids))
-    row["prompt_token_count"] = prompt_count
-    row["candidate_features"] = [
-        {
-            "candidate_id": int(item.get("candidate_id", i)),
-            "absolute_position": int(position),
-            "hidden_states": forward.position_hidden_states.get(str(position), {}) if forward.position_hidden_states else {},
-            "entropy": float(entropies[max(0, min(len(entropies) - 1, int(item.get("token_index", 1)) - 1))]) if entropies else None,
-        }
-        for i, (item, position) in enumerate(zip(candidates, positions))
-    ]
-    row["feature_extraction_status"] = "complete"
-    row["hidden_states"] = forward.hidden_states
-    if binary_cache_dir is not None:
-        # JSONL keeps a human-readable mirror. The actual feature cache is torch
-        # float16 so large hidden vectors do not silently become float64 text.
-        import torch
-        cache_dir = Path(binary_cache_dir)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(row.get("question_id", "row")))
-        cache_path = cache_dir / f"{safe_id}.pt"
-        depth_keys = sorted({key for item in row["candidate_features"] for key in item.get("hidden_states", {})}, key=float)
-        vectors = []
-        for item in row["candidate_features"]:
-            vectors.append([item.get("hidden_states", {}).get(key, []) for key in depth_keys])
-        payload = {
-            "question_id": str(row.get("question_id")),
-            "candidate_ids": [int(item.get("candidate_id", i)) for i, item in enumerate(row["candidate_features"])],
-            "depth_keys": depth_keys,
-            "hidden_states": torch.tensor(vectors, dtype=torch.float16) if vectors and depth_keys else torch.empty((0, 0, 0), dtype=torch.float16),
-        }
-        torch.save(payload, cache_path)
-        row["hidden_state_cache_file"] = str(cache_path)
-        row["hidden_state_cache_dtype"] = "float16"
-    row["hidden_state_dtype"] = "float16"
-    row["feature_extraction_fallback_tokenization"] = fallback
-    row["features_created_at"] = time.time()
-    return row
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(question_id=row["question_id"], cache_key=key, candidate_ids=ids,
+                   positions=positions, depths=list(DEPTHS), hidden_states=vectors)
+    tmp = path.with_suffix(".tmp")
+    torch.save(payload, tmp)
+    tmp.replace(path)
+    result["hidden_state_cache_file"] = str(path.relative_to(path.parent.parent))
+    return result
 
 
-def extract_features_jsonl(
-    input_path: Union[str, Path],
-    out_path: Union[str, Path],
-    model_id: str,
-    dtype: str = "float16",
-    device_map: str = "auto",
-    limit: Optional[int] = None,
-    resume: bool = True,
-) -> int:
-    """Read generation-only JSONL and append feature-enriched rows to another file."""
-    tokenizer, model = load_causal_lm(model_id, dtype, device_map)
-    done = existing_ids(out_path) if resume else set()
-    binary_cache_dir = Path(out_path).with_suffix("").with_name(Path(out_path).stem + "_hidden_states")
-    count = 0
-    for row in read_jsonl(input_path):
-        qid = str(row.get("question_id"))
-        if qid in done:
+def extract_features_jsonl(input_path, out_path, cfg, limit=None, resume=True):
+    source = unique_rows(read_jsonl(input_path))
+    out = Path(out_path)
+    if not source or Path(input_path).resolve() == out.resolve():
+        raise ValueError("Provide nonempty rollouts and a distinct feature output")
+    if any(r.get("rollout_key") != cfg.rollout_key() for r in source.values()):
+        raise ValueError("Rollout configuration mismatch. Use its saved config.")
+    keys = {qid: config_hash(["features-v2", row, DEPTHS]) for qid, row in source.items()}
+    pending = pending_rows(source, out, keys, resume)[:limit]
+    for row in read_jsonl(out):
+        if row["candidates"] and not (out.parent / row["hidden_state_cache_file"]).is_file():
+            raise ValueError("Missing cached tensor. Regenerate features with --no-resume.")
+    if not pending:
+        return 0
+    _, model = load_causal_lm(cfg.generation)
+    folder = out.parent / (out.stem + "_hidden_states")
+    for row in pending:
+        if row["model_dtype"] != str(model.dtype):
+            raise ValueError("Feature model dtype differs from generation")
+        key = keys[row["question_id"]]
+        result = extract_row_features(row, model, folder / f"{key}.pt", key)
+        append_jsonl(out, result)
+    return len(pending)
+
+
+def candidate_rows(rollouts):
+    """Keep references, labels and alignment metadata, no trace or vector copies."""
+    rows = []
+    for row in rollouts:
+        if "candidate_features" not in row:
+            raise ValueError("Run extract-features before candidate-table")
+        labels = checked_candidates(row)
+        features = _indexed(row["candidate_features"])
+        if features.keys() != _indexed(labels).keys():
+            raise ValueError("Feature/label ID mismatch")
+        for item in labels:
+            cid, t = item["candidate_id"], item["token_index"]
+            feature = features[str(cid)]
+            pos = len(row["prompt_token_ids"]) + t - 1
+            if pos != feature["absolute_position"]:
+                raise ValueError("Feature/label position mismatch")
+            rows.append(dict(question_id=row["question_id"], candidate_id=cid, token_index=t,
+                             label=int(item["correct"]), entropy=feature["entropy"],
+                             absolute_position=pos, cache_key=row["cache_key"],
+                             tensor_file=row["hidden_state_cache_file"]))
+    return rows
+
+
+def write_table(rollouts, source_path, table_path):
+    questions = unique_rows(rollouts)
+    rows = candidate_rows(questions.values())
+    for row in rows:
+        tensor = Path(source_path).parent / row["tensor_file"]
+        row["tensor_file"] = os.path.relpath(tensor, Path(table_path).parent)
+    # Also retain questions with zero candidates for inner calibration denominators.
+    meta = {qid: dict(full_correct=r["full_correct"], cache_key=r["cache_key"],
+                      count=len(r["candidates"])) for qid, r in questions.items()}
+    write_jsonl(table_path, rows)
+    write_json(str(table_path) + ".questions.json", {"questions": meta, "table_hash": table_hash(rows)})
+
+
+def table_hash(rows):
+    return config_hash(sorted(rows, key=lambda r: (r["question_id"], r["candidate_id"])))
+
+
+def load_table(table_path):
+    rows = list(read_jsonl(table_path))
+    meta = read_json(str(table_path) + ".questions.json")
+    if not rows or not meta or meta["table_hash"] != table_hash(rows):
+        raise ValueError("Empty or changed candidate table. Rebuild from extract-features output.")
+    questions = meta["questions"]
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["question_id"]].append(row)
+    if set(grouped) - questions.keys():
+        raise ValueError("Unexpected question in table")
+    width = None
+    for qid, info in questions.items():
+        group = grouped[qid]
+        if len(group) != info["count"]:
+            raise ValueError(f"Missing label for {qid}")
+        if not group:
             continue
-        append_jsonl(out_path, extract_row_features(row, tokenizer, model, binary_cache_dir=binary_cache_dir))
-        done.add(qid)
-        count += 1
-        if limit is not None and count >= limit:
-            break
-    return count
+        by_id = _indexed(group)
+        file = Path(table_path).parent / group[0]["tensor_file"]
+        data = torch.load(file, map_location="cpu", weights_only=True)
+        ids = data["candidate_ids"]
+        x = data["hidden_states"]
+        if (data["question_id"] != qid or data["cache_key"] != info["cache_key"]
+                or data["depths"] != list(DEPTHS) or len(ids) != len(group)
+                or set(map(str, ids)) != by_id.keys() or len(data["positions"]) != len(ids)):
+            raise ValueError(f"Tensor/label mismatch for {qid}")
+        if (x.ndim != 3 or x.shape[:2] != (len(ids), len(DEPTHS)) or x.shape[2] == 0
+                or x.dtype != torch.float16 or not torch.isfinite(x).all()
+                or width is not None and width != x.shape[2]):
+            raise ValueError(f"Invalid hidden states for {qid}")
+        width = x.shape[2]
+        for i, cid in enumerate(ids):
+            row = by_id[str(cid)]
+            if (row["tensor_file"] != group[0]["tensor_file"] or row["cache_key"] != data["cache_key"]
+                    or row["absolute_position"] != data["positions"][i]):
+                raise ValueError(f"Misaligned candidate for {qid}")
+            row["hidden_states"] = x[i].numpy()
+    rows.sort(key=lambda r: (r["question_id"], r["token_index"]))
+    return rows, {qid: info["full_correct"] for qid, info in questions.items()}

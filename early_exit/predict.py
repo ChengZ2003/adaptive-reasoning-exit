@@ -1,24 +1,33 @@
-"""Apply a saved probe to candidate rows and emit per-question probabilities."""
-from __future__ import annotations
+"""Optional inference on a disjoint dataset with a saved, calibrated fold model."""
 import argparse
-from pathlib import Path
-import json
-from .io import read_jsonl
-from .probes import predict_rows
+
+from .features import load_table
+from .io import read_json, write_jsonl
+from .probes import load_probe, make_features, validate_rows
 
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description="Predict candidate exit correctness")
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True)
     parser.add_argument("--probe", required=True)
-    parser.add_argument("--feature", choices=["length", "entropy", "linear", "mlp"])
     parser.add_argument("--out", required=True)
-    args=parser.parse_args(argv)
-    rows=list(read_jsonl(args.input))
-    state=json.loads(Path(args.probe).read_text(encoding="utf-8"))
-    predictions=predict_rows(rows,state,args.feature)
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out).write_text(json.dumps(predictions, ensure_ascii=False, indent=2), encoding="utf-8")
+    args = parser.parse_args(argv)
+    rows, full = load_table(args.input)
+    validate_rows(rows)
+    saved = read_json(args.probe)
+    if set(saved["development_ids"]).intersection(full):
+        raise ValueError("Use OOF predictions for development questions")
+    probe = load_probe(saved["state"])
+    x = [make_features(r, saved["feature"], saved["depth"]) for r in rows]
+    records = []
+    for row, prob in zip(rows, probe.predict_proba(x), strict=True):
+        records.append(dict(question_id=row["question_id"], candidate_id=row["candidate_id"],
+                            token_index=row["token_index"], cache_key=row["cache_key"],
+                            probability=prob, feature=saved["feature"], fold=saved["fold"],
+                            threshold=saved["threshold"], source="independent"))
+    write_jsonl(args.out, records)
     return 0
 
-if __name__ == "__main__": raise SystemExit(main())
+
+if __name__ == "__main__":
+    raise SystemExit(main())
