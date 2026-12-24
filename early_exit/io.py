@@ -71,3 +71,24 @@ def config_hash(config: Any) -> str:
 
 def existing_ids(path: Union[str, Path], key: str = "question_id") -> set[str]:
     return {str(row[key]) for row in read_jsonl(path) if key in row}
+
+
+def unique_rows(rows, key="question_id"):
+    result = {}
+    for row in rows:
+        value = str(row[key])
+        if not value or value in result:
+            raise ValueError(f"Missing or duplicate {key}: {value}")
+        result[value] = row
+    return result
+
+
+def pending_rows(rows, out_path, keys, resume):
+    """Validate the whole existing cache before appending anything."""
+    if not resume:
+        write_jsonl(out_path, [])
+    done = unique_rows(read_jsonl(out_path))
+    for qid, row in done.items():
+        if qid not in keys or row.get("cache_key") != keys[qid]:
+            raise ValueError(f"Incompatible cache for {qid}. Use a new output path or --no-resume.")
+    return [row for qid, row in rows.items() if qid not in done]

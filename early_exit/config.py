@@ -1,41 +1,47 @@
-"""Configuration objects for the adaptive early-exit experiments.
-
-The dataclasses intentionally contain only JSON-serialisable values so every run can
-write the exact configuration next to its cache.
-"""
-from __future__ import annotations
-
+"""Versioned settings. Only rollout-affecting fields enter the collection key."""
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import json
-from typing import Any, Dict, Optional, Union, List
+
+from .io import config_hash, write_json
+
+MODEL_ID = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
+REVISION = "ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562"
+DEPTHS = ("0.25", "0.50", "0.75", "1.00")
+BUDGETS = (256, 512, 1024)
+CUES = ("wait", "hmm", "alternatively", "let's check", "let us check", "double check", "double-check")
 
 
 @dataclass
 class GenerationConfig:
-    model_id: str = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
+    model_id: str = MODEL_ID
+    revision: str | None = REVISION
     max_new_tokens: int = 2048
     exit_max_new_tokens: int = 64
     temperature: float = 0.0
     top_p: float = 0.95
-    do_sample: Optional[bool] = None
     seed: int = 42
-    dtype: str = "float16"
+    dtype: str = "bfloat16"
     device_map: str = "auto"
-    batch_size: int = 1
+    batch_size: int = 2
+    forced_batch_size: int = 4
 
-    def resolved_do_sample(self) -> bool:
-        return bool(self.temperature > 0) if self.do_sample is None else self.do_sample
+    def __post_init__(self):
+        if self.model_id != MODEL_ID and self.revision == REVISION:
+            self.revision = None
+        if min(self.max_new_tokens, self.exit_max_new_tokens, self.batch_size, self.forced_batch_size) < 1:
+            raise ValueError("Token limits and batch sizes must be positive")
+        if self.temperature < 0 or not 0 < self.top_p <= 1:
+            raise ValueError("Invalid sampling configuration")
 
 
 @dataclass
 class CandidateConfig:
-    cues: list[str] = field(default_factory=lambda: [
-        "hmm", "wait", "alternatively", "let's check", "let us check",
-        "therefore", "thus", "so",
-    ])
+    cues: list[str] = field(default_factory=lambda: list(CUES))
+    min_start_tokens: int = 96
     min_gap_tokens: int = 96
     max_candidates: int = 5
+    earliest_tokens: list[int] = field(default_factory=lambda: [96, 224, 416, 704, 1088])
 
 
 @dataclass
@@ -44,9 +50,14 @@ class ProbeConfig:
     inner_val_fraction: float = 0.2
     max_harmful_exit_rate: float = 0.05
     seed: int = 42
-    epochs: int = 100
+    epochs: int = 60
     learning_rate: float = 1e-3
-    hidden_dim: int = 64
+    hidden_dim: int = 32
+    weight_decay: float = 1e-3
+    batch_size: int = 64
+    patience: int = 6
+    c: float = 1.0
+    depth: str = "1.00"
 
 
 @dataclass
@@ -54,29 +65,25 @@ class ExperimentConfig:
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     candidates: CandidateConfig = field(default_factory=CandidateConfig)
     probe: ProbeConfig = field(default_factory=ProbeConfig)
-    prompt_style: str = "deepseek_r1_math"
+    prompt: str = "Solve the problem step by step and put your final answer in \\boxed{{}}.\n\n{question}"
+    forced_exit_suffix: str = "\n</think>\n\nTherefore, the final answer is \\boxed{"
     answer_tolerance: float = 1e-6
-    version: str = "stage1-v1"
+    version: str = "rollout-v2"
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self):
         return asdict(self)
 
-    def save(self, path: Union[str, Path]) -> None:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    def rollout_key(self):
+        settings = self.to_dict()
+        del settings["probe"]
+        return config_hash([settings, BUDGETS, "token-prefix-v2"])
+
+    def save(self, path):
+        write_json(path, self.to_dict())
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "ExperimentConfig":
-        return cls(
-            generation=GenerationConfig(**data.get("generation", {})),
-            candidates=CandidateConfig(**data.get("candidates", {})),
-            probe=ProbeConfig(**data.get("probe", {})),
-            prompt_style=data.get("prompt_style", "deepseek_r1_math"),
-            answer_tolerance=data.get("answer_tolerance", 1e-6),
-            version=data.get("version", "stage1-v1"),
-        )
-
-    @classmethod
-    def load(cls, path: Union[str, Path]) -> "ExperimentConfig":
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+    def load(cls, path):
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls(generation=GenerationConfig(**data.pop("generation", {})),
+                   candidates=CandidateConfig(**data.pop("candidates", {})),
+                   probe=ProbeConfig(**data.pop("probe", {})), **data)

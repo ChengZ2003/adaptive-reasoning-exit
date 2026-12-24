@@ -1,92 +1,68 @@
-"""Locate natural reasoning cues and map them to generated-token prefixes."""
-from __future__ import annotations
-
-from dataclasses import asdict, dataclass
+"""Online cue detection on complete, observed token boundaries."""
+from dataclasses import dataclass
 import re
-from typing import Any, Iterable, Optional, Union, List, Dict
+
+from .config import CUES
 
 
 @dataclass
 class CandidatePosition:
     candidate_id: int
-    token_index: int  # one-based generated prefix length, including the cue
+    token_index: int
     char_start: int
     char_end: int
     cue: str
     kind: str
-    text: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
-def _token_count_at(text: str, char_end: int, tokenizer: Any = None, token_ids: Optional[List[int]] = None) -> int:
-    prefix = text[:char_end]
-    if tokenizer is not None and token_ids:
-        # Decode generated prefixes from the exact IDs used by generation. This
-        # avoids a silent BPE re-tokenization shift at whitespace/cue boundaries.
-        try:
-            for count in range(1, len(token_ids) + 1):
-                decoded = tokenizer.decode(token_ids[:count], skip_special_tokens=True)
-                if len(decoded) >= len(prefix):
-                    return count
-        except Exception:
-            pass
-    if tokenizer is not None:
-        try:
-            encoded = tokenizer(prefix, add_special_tokens=False, return_offsets_mapping=True)
-            offsets = encoded.get("offset_mapping")
-            if offsets:
-                return max(1, sum(1 for start, end in offsets if end <= char_end and end > start))
-            ids = encoded["input_ids"]
-            if ids and isinstance(ids[0], list):
-                ids = ids[0]
-            return max(1, len(ids))
-        except Exception:
-            try:
-                ids = tokenizer.encode(prefix, add_special_tokens=False)
-                return max(1, len(ids))
-            except Exception:
-                pass
-    # This fallback is deterministic and deliberately conservative for fixtures.
-    return max(1, len(re.findall(r"\S+", prefix)))
+def _chunks(text, tokenizer, token_ids):
+    if token_ids is None:  # Text-only fixtures
+        for match in re.finditer(r"\n[ \t]*\n|[^\s]+|[^\S\n]+|\n", text):
+            yield match.group()
+        return
+    from tokenizers.decoders import DecodeStream
+
+    stream = DecodeStream(skip_special_tokens=False)
+    for token_id in token_ids:
+        yield stream.step(tokenizer.backend_tokenizer, token_id) or ""
 
 
-def find_candidates(
-    text: str,
-    tokenizer: Any = None,
-    cues: Optional[Iterable[str]] = None,
-    min_gap_tokens: int = 96,
-    max_candidates: int = 5,
-    token_ids: Optional[List[int]] = None,
-) -> list[CandidatePosition]:
-    cues = list(cues or ["hmm", "wait", "alternatively", "let's check", "let us check", "therefore", "thus", "so"])
-    events: list[tuple[int, int, str, str]] = []
-    lowered = text.lower()
-    for cue in cues:
-        pattern = re.escape(cue.lower())
-        # Word boundaries avoid matching the "so" in unrelated words.
-        regex = re.compile(rf"(?<!\w){pattern}(?!\w)", re.I)
-        for match in regex.finditer(lowered):
-            events.append((match.start(), match.end(), cue, "cue"))
-    # A paragraph boundary is an observable point even when no cue was emitted.
-    for match in re.finditer(r"\n\s*\n+", text):
-        end = match.end()
-        if end > 0:
-            events.append((match.start(), end, "paragraph", "paragraph"))
-    events.sort(key=lambda x: (x[1], x[0]))
-    selected: list[CandidatePosition] = []
-    last_token = -10**9
-    for start, end, cue, kind in events:
-        token_index = _token_count_at(text, end, tokenizer, token_ids)
-        if token_index - last_token < min_gap_tokens:
-            continue
-        selected.append(CandidatePosition(
-            candidate_id=len(selected), token_index=token_index,
-            char_start=start, char_end=end, cue=cue, kind=kind,
-            text=text[:end],
-        ))
-        last_token = token_index
+def find_candidates(text, tokenizer=None, cues=CUES, min_gap_tokens=96, max_candidates=5,
+                    token_ids=None, min_start_tokens=0, earliest_tokens=()):
+    """Use only the current decoded chunk and bounded left context.
+
+    The token containing the end of a cue is included in full, even if it also
+    contains punctuation. Never consult the next token to check a word boundary.
+    """
+    patterns = [re.escape(c) for c in cues if c]
+    pattern = re.compile(r"\n[ \t]*\n" + (r"|(?<!\w)(?:" + "|".join(patterns) + r")(?!\w)"
+                                         if patterns else ""), re.I)
+    window = max(64, max(map(len, cues), default=0) + 1)
+    selected = []
+    tail, offset, last = "", 0, 0
+    for t, chunk in enumerate(_chunks(text, tokenizer, token_ids), 1):
         if len(selected) >= max_candidates:
             break
+        if not chunk:
+            continue
+        observed = tail + chunk
+        slot = len(selected)
+        start = earliest_tokens[slot] if slot < len(earliest_tokens) else 0
+        if t >= max(min_start_tokens, start) and (not selected or t - last >= min_gap_tokens):
+            for match in pattern.finditer(observed, max(0, len(tail) - window)):
+                if match.end() <= len(tail):
+                    continue
+                cue = match.group()
+                char_end = offset + len(chunk)
+                if token_ids is not None:
+                    prefix = tokenizer.decode(token_ids[:t], skip_special_tokens=False,
+                                              clean_up_tokenization_spaces=False)
+                    if prefix != text[:char_end]:
+                        raise ValueError("Stream and token prefix do not agree")
+                selected.append(CandidatePosition(slot, t, offset - len(tail) + match.start(),
+                                                  char_end, cue, "paragraph" if "\n" in cue else "cue"))
+                last = t
+                break
+        offset += len(chunk)
+        tail = observed[-window:]
     return selected

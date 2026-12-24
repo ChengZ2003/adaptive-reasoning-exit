@@ -1,25 +1,19 @@
-"""Prompt construction kept separate from generation for reproducibility."""
-from __future__ import annotations
-from typing import Any
+"""A single chat turn. Never re-encode generated reasoning."""
+from .config import ExperimentConfig
 
 
-def build_prompt(question: str, tokenizer: Any = None, style: str = "deepseek_r1_math") -> str:
-    user = (
-        "Solve the following problem carefully. Think step by step, then provide the final answer.\n\n"
-        f"Problem: {question}\n\nAnswer:"
-    )
-    if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
-        try:
-            messages = [{"role": "user", "content": user}]
-            return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        except Exception:
-            pass
-    return user
+def build_prompt(question, tokenizer, cfg: ExperimentConfig):
+    messages = [{"role": "user", "content": cfg.prompt.format(question=question)}]
+    rendered = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    if not rendered.rstrip().endswith("<think>"):
+        raise ValueError("Expected a DeepSeek-R1 generation template ending in <think>")
+    ids = tokenizer.encode(rendered, add_special_tokens=False)
+    if ids[:2] == [tokenizer.bos_token_id] * 2:
+        raise ValueError("Duplicate BOS in rendered prompt")
+    return rendered, ids
 
 
-def build_forced_answer_prompt(question: str, reasoning_prefix: str) -> str:
-    return (
-        "Solve the problem below. The text after <reasoning_prefix> is a partial private reasoning trace. "
-        "Do not continue the reasoning. Give only the final answer, with no explanation.\n\n"
-        f"Problem: {question}\n\n<reasoning_prefix>\n{reasoning_prefix}\n</reasoning_prefix>\n\nFinal answer:"
-    )
+def forced_input(prompt_ids, generated_ids, token_index, suffix_ids):
+    if not 0 < token_index <= len(generated_ids):
+        raise ValueError("Checkpoint outside generated tokens")
+    return prompt_ids + generated_ids[:token_index] + suffix_ids
