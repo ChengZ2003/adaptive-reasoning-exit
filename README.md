@@ -80,7 +80,12 @@ python -m early_exit failure-html --rollouts outputs/gsm/features.jsonl \
   --predictions outputs/dev/probes/mlp_oof.jsonl --out outputs/dev/failures.html
 ```
 
-默认使用各折阈值。两条命令都支持 `--threshold 0.90` 进行固定阈值诊断，建议另存结果。策略表同时报告完整推理、精确 Fixed-256/512/1024 和各探针。主成本含强制续写及生成的 EOS，另报注入后缀成本。用浏览器离线打开 `outputs/dev/failures.html`，高亮位置是该题第一次过阈值且回答错误的位置。报告可以为空。查看 `parse_failed` 和 `truncated` 后再判断是否属于模型自行纠错。
+策略表同时报告完整推理、精确 Fixed-256/512/1024 和各探针。主成本含强制续写及生成的 EOS，另报注入后缀成本。两条命令使用相同的两个独立参数。
+
+- `--threshold` 控制首次退出，省略时使用 OOF 各折校准阈值。指定固定值可回放另一种策略。
+- `--high-confidence-threshold` 只用于退出后的错答分类，默认 `0.90`。例如给两条命令都追加 `--high-confidence-threshold 0.95`，可按相同标准查看统计和 HTML，无需重新训练。
+
+离线打开 `outputs/dev/failures.html`。页面统计全部有害退出，并优先展开首次退出概率达到高置信度界限的有效错答。其他有效错答、解析失败和截断分别折叠。解析失败与截断仍按未答对计入策略指标。没有探针概率的基线，其高置信度计数为 `null`。
 
 ## 缓存与续跑
 

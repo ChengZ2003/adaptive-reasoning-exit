@@ -8,6 +8,10 @@ _BOX = re.compile(r"\\boxed\s*\{")
 _FINAL = re.compile(r"(?:final answer|answer)\s*(?:is|:|=)\s*([^\n]+)", re.I)
 _NUMBER = r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
 _UNITS = r"(?:dollars?|cents?|usd|kg|g|km|m|cm|mm|lbs?|oz|miles?|feet|ft|inches|hours?|minutes?|seconds?|days?|years?|liters?|apples?|clips?|people|books?)"
+_GSM_UNIT = re.compile(rf"(?<![a-z])({_UNITS})(?:\^([23]))?$", re.I)
+_COUNT = re.compile(rf"({_NUMBER})[ \t]+([a-z]{{3,}})", re.I | re.ASCII)
+_MATH_WORDS = {"plus", "minus", "times", "equals", "cos", "sin", "tan", "log", "abs", "mod", "over",
+               "percent", "dozen", "hundred", "thousand", "million", "billion", "trillion"}
 
 
 def normalize_answer(text):
@@ -45,12 +49,43 @@ def extract_reference_answer(text):
     return extract_final_answer(matches[-1] if matches else text)
 
 
+def _strip_gsm_unit(value):
+    """Keep unit abbreviations, but don't treat attached variables or arbitrary powers as units."""
+    unit = _GSM_UNIT.search(value)
+    if unit:
+        name, power = unit.groups()
+        prefix = value[:unit.start()]
+        if power and name.lower() not in {"m", "km", "cm", "mm"}:
+            return value
+        if len(name) > 1 or prefix.endswith(" "):
+            return prefix.strip()
+
+    # Extend the known units only for a single number and a separate count noun.
+    match = _COUNT.fullmatch(value)
+    if not match:
+        return value
+    number, word = match.groups()
+    word = word.lower()
+    if word in _MATH_WORDS or word.removesuffix("s") in _MATH_WORDS or not re.search("[aeiou]", word):
+        return value
+    plural = word.endswith("s") or word in {"children", "men", "women", "sheep", "fish"}
+    # A bare word after 1 can also be an operator or a symbol, e.g. "1 squared".
+    singular = number == "1" and word in {"student", "marble", "ticket", "notebook", "child", "person"}
+    return number if plural or singular else value
+
+
 def _numeric(value, allow_units):
+    if allow_units:
+        # Let _NUMBER enforce groups of three. Never join arbitrary spaced digits.
+        value = re.sub(r"(?<=\d)[ \t]*\\,[ \t]*(?=\d)", ",", value)
     value = value.replace(r"\,", " ").replace(r"\$", "").strip()
     value = re.sub(r"^([-+]?)\s*[$£€]\s*", r"\1", value)
     if allow_units or r"\text{" in value or r"\mathrm{" in value:
         value = re.sub(r"\\(?:text|mathrm)\{([^{}]*)\}", r" \1", value).strip()
-        value = re.sub(rf"\s*{_UNITS}(?:\^?[23])?$", "", value, flags=re.I).strip()
+        if allow_units:
+            value = _strip_gsm_unit(value)
+        else:
+            value = re.sub(rf"\s*{_UNITS}(?:\^?[23])?$", "", value, flags=re.I).strip()
     value = re.sub(r"^([+-]?)\\[dt]?frac\{([+-]?\d+)\}\{(\d+)\}$", r"\1\2/\3", value)
     match = re.fullmatch(rf"({_NUMBER})(?:\s*/\s*({_NUMBER}))?\s*(%?)", value)
     if not match:
@@ -90,6 +125,9 @@ def _compare(prediction, reference, tolerance, dataset):
 
 
 def answers_equal(prediction, reference, tolerance=1e-6, dataset="math500"):
+    if dataset.lower().startswith("gsm"):
+        prediction = extract_final_answer(str(prediction))
+        reference = extract_reference_answer(str(reference))
     return _compare(prediction, reference, tolerance, dataset) is True
 
 

@@ -70,6 +70,29 @@ def test_threshold_replays_first_candidate_per_question():
     assert choose_threshold(rows, [.95, .90], {"q1": True}, 0)["threshold"] == .95
 
 
+def test_threshold_prefers_highest_equivalent_cutoff():
+    row = dict(question_id="q", token_index=100, label=1)
+    chosen = choose_threshold([row], [.93], {"q": True}, .05)
+    assert chosen["threshold"] == .93 and chosen["coverage"] == 1
+
+
+def test_threshold_prefers_less_harm_before_higher_cutoff():
+    # Same coverage: .6 exits correctly before the later .99 mistake.
+    rows = [dict(question_id="q", token_index=200, label=0), dict(question_id="q", token_index=100, label=1)]
+    chosen = choose_threshold(rows, [.99, .6], {"q": True}, 1)
+    assert chosen["threshold"] == .6 and chosen["harmful_exit_rate"] == 0
+    # If the first answer is wrong, skipping it is preferable at equal coverage.
+    rows[0]["label"], rows[1]["label"] = 1, 0
+    assert choose_threshold(rows, [.99, .6], {"q": True}, 1)["threshold"] == .99
+
+
+def test_threshold_prefers_feasible_coverage_before_harm():
+    rows = [dict(question_id=q, token_index=100, label=y) for q, y in [("a", 0), ("b", 1)]]
+    full = {"a": True, "b": True}
+    assert choose_threshold(rows, [.4, .9], full, .5)["threshold"] == .4
+    assert choose_threshold(rows, [.4, .9], full, .49)["threshold"] == .9
+
+
 def test_compare_policies_uses_exact_budgets_and_named_probes():
     row = question()
     preds = records(row, [.9])
@@ -110,3 +133,45 @@ def test_bad_predictions_fail_closed(kind):
                              nan=dict(probability=float("nan")))[kind])
     with pytest.raises(ValueError):
         align_predictions([row], preds)
+
+
+def test_harmful_breakdown_uses_first_exit_only_and_keeps_policy_metrics():
+    rows, preds = [], []
+    for qid, status, prob in [("low", "incorrect", .6), ("high", "incorrect", .9),
+                              ("parse", "parse_failed", .98), ("cut", "truncated", .99),
+                              ("both_wrong", "incorrect", .99)]:
+        row = question(qid, full=qid != "both_wrong", points=((100, False, 20), (150, False, 5)))
+        row["forced_answers"][0]["status"] = status
+        rows.append(row)
+        preds.extend(records(row, [prob, 1.]))
+    rows.append(question("empty", points=()))
+    policies = compare_policies(rows, {"linear": preds[::-1]})
+    stats = policies[-1]
+    assert stats["harmful_exit_count"] == 4 and stats["harmful_exit_rate"] == .8
+    assert stats["valid_wrong_answer_count"] == 2
+    assert stats["high_confidence_wrong_exit_count"] == 1
+    assert stats["parse_failure_count"] == stats["truncation_count"] == 1
+    assert stats["high_confidence_threshold"] == .90
+    assert all(s["high_confidence_wrong_exit_count"] is None for s in policies[:-1])
+    changed = compare_policies(rows, {"linear": preds}, high_confidence_threshold=.6)[-1]
+    assert changed == {**stats, "high_confidence_wrong_exit_count": 2, "high_confidence_threshold": .6}
+    override = compare_policies(rows, {"linear": preds}, threshold=.995)[-1]
+    assert override["high_confidence_wrong_exit_count"] == 4
+    assert override["parse_failure_count"] == override["truncation_count"] == 0
+
+
+def test_fixed_exit_has_a_status_but_no_probe_confidence():
+    row = question()
+    row["fixed_answers"][0].update(correct=False, status="incorrect")
+    fixed = compare_policies([row], {})[1]
+    assert fixed["harmful_exit_count"] == fixed["valid_wrong_answer_count"] == 1
+    assert fixed["high_confidence_wrong_exit_count"] is None
+
+
+@pytest.mark.parametrize("value", [-.01, 1.01, float("nan")])
+def test_confidence_cutoff_must_be_a_probability(value, tmp_path):
+    row = question()
+    with pytest.raises(ValueError, match="High-confidence"):
+        compare_policies([row], {"linear": records(row, [.9])}, high_confidence_threshold=value)
+    with pytest.raises(ValueError, match="High-confidence"):
+        write_failure_html([], tmp_path / "wrong.html", high_confidence_threshold=value)

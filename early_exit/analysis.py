@@ -7,7 +7,8 @@ from statistics import median
 from .config import BUDGETS
 from .features import checked_candidates
 from .io import atomic_write_text, unique_rows
-from .metrics import exit_cost, outcome_rates, summarize_policy
+from .metrics import (DEFAULT_HIGH_CONFIDENCE, exit_cost, failure_counts, failure_group,
+                      outcome_rates, summarize_policy)
 
 
 def pilot_summary(rollouts):
@@ -42,10 +43,11 @@ def pilot_summary(rollouts):
 
 
 def choose_threshold(rows, probabilities, full, max_harmful_exit_rate):
-    """Maximize first-crossing coverage under the validation harm cap."""
+    """Among feasible exits, prefer coverage, then lower harm, then higher cutoffs."""
     ordered = sorted(zip(rows, probabilities, strict=True), key=lambda p: p[0]["token_index"])
     # Strictly above 1 represents abstention even for a saturated sigmoid.
     best = dict(threshold=math.nextafter(1., math.inf), coverage=0., **outcome_rates(full, {}))
+    best_key = (0., 0., best["threshold"])
     for threshold in sorted({0., *map(float, probabilities)}):
         exits = {}
         for row, prob in ordered:
@@ -54,7 +56,11 @@ def choose_threshold(rows, probabilities, full, max_harmful_exit_rate):
         rates = outcome_rates(full, exits)
         harm = rates["harmful_exit_rate"]
         coverage = len(exits) / len(full)
-        if harm is not None and harm <= max_harmful_exit_rate and coverage > best["coverage"]:
+        if harm is None or harm > max_harmful_exit_rate:
+            continue
+        key = (coverage, -harm, threshold)
+        if key > best_key:
+            best_key = key
             best = dict(threshold=threshold, coverage=coverage, **rates)
     return best
 
@@ -111,11 +117,11 @@ def replay_policy(pairs, threshold=None):
     for item, pred in pairs:
         cutoff = pred["threshold"] if threshold is None else threshold
         if pred["probability"] >= cutoff:
-            return item
+            return {**item, "exit_probability": pred["probability"]}
     return None
 
 
-def compare_policies(rollouts, predictions, threshold=None):
+def compare_policies(rollouts, predictions, threshold=None, high_confidence_threshold=DEFAULT_HIGH_CONFIDENCE):
     if not rollouts:
         raise ValueError("Empty evaluation set")
     choices = {"full_reasoning": {r["question_id"]: None for r in rollouts}}
@@ -128,7 +134,8 @@ def compare_policies(rollouts, predictions, threshold=None):
         choices[name] = {qid: replay_policy(pairs, threshold) for qid, pairs in aligned.items()}
     results = []
     for name, decisions in choices.items():
-        stats = summarize_policy(rollouts, name, decisions)
+        confidence = high_confidence_threshold if name in predictions else None
+        stats = summarize_policy(rollouts, name, decisions, high_confidence_threshold=confidence)
         if name in predictions:
             stats["threshold"] = threshold if threshold is not None else "per_fold"
             stats["fold_thresholds"] = {p["fold"]: p["threshold"] for p in predictions[name]}
@@ -147,32 +154,52 @@ def failure_cases(rollouts, predictions, threshold=None):
     return cases
 
 
-def write_failure_html(cases, path):
+def write_failure_html(cases, path, high_confidence_threshold=DEFAULT_HIGH_CONFIDENCE):
+    counts = failure_counts([case[2] for case in cases], high_confidence_threshold)
+    groups = defaultdict(list)
+    for case in cases:
+        groups[failure_group(case[2], high_confidence_threshold)].append(case)
     parts = ["""<!doctype html><html lang="zh"><meta charset="utf-8"><title>Failure Cases</title>
 <style>body{max-width:1100px;margin:2rem auto;font:16px/1.6 system-ui;padding:1rem}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fb;padding:1em}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:.4rem}
-.actual-error,mark{background:#ffd6d6;color:#781919}td{overflow-wrap:anywhere}</style>
-<h1>Failure Cases · 首次错误退出</h1>""", f"<p>共 {len(cases)} 例</p>"]
-    for row, pairs, choice, override in cases:
-        point = next(c for c in row["candidates"] if c["candidate_id"] == choice["candidate_id"])
-        t = point["char_end"]
-        trace = row["reasoning"]
-        features = {c["candidate_id"]: c["entropy"] for c in row["candidate_features"]}
-        parts.append(f"""<section><h2>{escape(row['question_id'])}</h2><p>{escape(row['question'])}</p>
+.actual-error,mark{background:#ffd6d6;color:#781919}td{overflow-wrap:anywhere}
+summary{cursor:pointer;font-weight:bold;padding:.8rem;background:#eef3fa;margin-top:1rem}</style>
+<h1>Failure Cases · 有害退出</h1>""", f"""<p>全部有害退出 {len(cases)} 例，含有效错答
+{counts['valid_wrong_answer_count']} 例，其中高置信度错答 {counts['high_confidence_wrong_exit_count']} 例。
+解析失败 {counts['parse_failure_count']} 例，截断 {counts['truncation_count']} 例。</p>
+<p>按首次触发时的预测概率分类。高置信度界限为 {high_confidence_threshold}，不改变策略退出阈值。</p>"""]
+    for group, title in (("high_confidence_wrong", "高置信度错答"), ("incorrect", "其他有效错答"),
+                         ("parse_failed", "解析失败"), ("truncated", "截断")):
+        opened = " open" if group == "high_confidence_wrong" else ""
+        parts.append(f"<details{opened}><summary>{title} · {len(groups[group])} 例</summary>")
+        for case in groups[group]:
+            parts.append(_case_html(*case))
+        parts.append("</details>")
+    atomic_write_text(path, "\n".join(parts) + "</html>")
+
+
+def _case_html(row, pairs, choice, override):
+    parts = []
+    point = next(c for c in row["candidates"] if c["candidate_id"] == choice["candidate_id"])
+    t = point["char_end"]
+    trace = row["reasoning"]
+    features = {c["candidate_id"]: c["entropy"] for c in row["candidate_features"]}
+    parts.append(f"""<section><h2>{escape(row['question_id'])}</h2>
+<p>首次退出概率 {choice['exit_probability']} · 判分 {escape(choice['status'])}</p><p>{escape(row['question'])}</p>
 <p>标准答案 {escape(row['reference_answer'])} · 完整回答 {escape(row['full_answer'])}</p>
 <pre>{escape(trace[:t])}<mark>← 错误退出 · token {choice['token_index']}</mark>{escape(trace[t:])}</pre>
 <h3>最终回答</h3><pre>{escape(row['final_segment'])}</pre>
 <p>注入后缀</p><pre>{escape(row['forced_exit_suffix'])}</pre>
-<table><tr><th>候选</th><th>Token</th><th>折</th><th>概率</th><th>阈值</th>
+<table><tr><th>候选</th><th>Token</th><th>折</th><th>概率</th><th>退出阈值</th>
 <th>熵</th><th>判分</th><th>强制回答续写</th></tr>""")
-        for item, pred in pairs:
-            cid = item["candidate_id"]
-            css = "actual-error" if cid == choice["candidate_id"] else ""
-            cutoff = pred["threshold"] if override is None else override
-            parts.append(f"""<tr class="{css}"><td>{cid}</td><td>{item['token_index']}</td>
+    for item, pred in pairs:
+        cid = item["candidate_id"]
+        css = "actual-error" if cid == choice["candidate_id"] else ""
+        cutoff = pred["threshold"] if override is None else override
+        parts.append(f"""<tr class="{css}"><td>{cid}</td><td>{item['token_index']}</td>
 <td>{pred['fold']}</td><td>{pred['probability']:.5f}</td><td>{cutoff:.5f}</td>
 <td>{features[cid]:.4f}</td><td>{escape(item['status'])}</td>
 <td><pre>{escape(item['answer_text'])}</pre></td></tr>""")
-        parts.append("</table></section>")
-    atomic_write_text(path, "\n".join(parts) + "</html>")
+    parts.append("</table></section>")
+    return "\n".join(parts)

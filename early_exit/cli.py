@@ -9,6 +9,7 @@ from .config import ExperimentConfig
 from .data import SOURCES, prepare_data
 from .features import extract_features_jsonl, write_table
 from .io import read_jsonl, unique_rows, write_json
+from .metrics import DEFAULT_HIGH_CONFIDENCE
 from .rollout import collect_jsonl
 
 
@@ -53,6 +54,8 @@ def build_parser():
         if cmd in ("compare-policies", "failure-html"):
             p.add_argument("--predictions", required=True, nargs="+" if cmd == "compare-policies" else None)
             p.add_argument("--threshold", type=float, help="Override calibrated fold thresholds")
+            p.add_argument("--high-confidence-threshold", type=float, default=DEFAULT_HIGH_CONFIDENCE,
+                           help="Classify wrong exits after replay (default 0.90)")
     return parser
 
 
@@ -91,11 +94,11 @@ def main(argv=None):
             if not predictions or predictions[0]["feature"] in records:
                 raise ValueError("Expected a nonempty OOF JSONL per distinct probe")
             records[predictions[0]["feature"]] = predictions
-        stats = compare_policies(_rows(args.rollouts), records, args.threshold)
+        stats = compare_policies(_rows(args.rollouts), records, args.threshold, args.high_confidence_threshold)
         write_json(args.out, stats)
     elif args.command == "failure-html":
         cases = failure_cases(_rows(args.rollouts), _rows(args.predictions), args.threshold)
-        write_failure_html(cases, args.out)
+        write_failure_html(cases, args.out, args.high_confidence_threshold)
     return 0
 
 

@@ -98,6 +98,43 @@ def test_cli_end_to_end_oof_and_html(pipeline, tmp_path, cfg):
         run(*render)
 
 
+def test_failure_html_matches_policy_counts_and_custom_cutoff(pipeline, tmp_path):
+    features = pipeline[3]
+    rows = list(read_jsonl(features))[:4]
+    records = []
+    cases = [("incorrect", .70), ("truncated", .99), ("parse_failed", .98), ("incorrect", .90)]
+    for row, (status, score) in zip(rows, cases, strict=True):
+        row["forced_answers"][0].update(status=status, truncated=status == "truncated")
+        for item in row["forced_answers"]:
+            records.append(dict(question_id=row["question_id"], candidate_id=item["candidate_id"],
+                                token_index=item["token_index"], cache_key=row["cache_key"],
+                                probability=score if item["candidate_id"] == 0 else 1.,
+                                feature="mlp", fold=0, threshold=.50))
+    source, oof = tmp_path / "cases.jsonl", tmp_path / "oof.jsonl"
+    write_jsonl(source, rows)
+    write_jsonl(oof, records[::-1])
+    html, summary = tmp_path / "failure.html", tmp_path / "policies.json"
+    for options, high in [((), 1), (("--high-confidence-threshold", .70), 2)]:
+        args = ("--rollouts", source, "--predictions", oof, *options)
+        run("compare-policies", *args, "--out", summary)
+        run("failure-html", *args, "--out", html)
+        stats = read_json(summary)[-1]
+        assert stats["threshold"] == "per_fold" and stats["fold_thresholds"] == {"0": .50}
+        assert stats["harmful_exit_count"] == 4 and stats["valid_wrong_answer_count"] == 2
+        assert stats["high_confidence_wrong_exit_count"] == high
+        assert stats["parse_failure_count"] == stats["truncation_count"] == 1
+        text = html.read_text()
+        assert "全部有害退出 4 例" in text and "有效错答 2 例" in " ".join(text.split())
+        assert f"<details open><summary>高置信度错答 · {high} 例</summary>" in text
+        assert f"其他有效错答 · {2 - high} 例" in text
+        assert "解析失败 · 1 例" in text and "截断 · 1 例" in text
+        first_group = text.split("</details>")[0]
+        assert first_group.count("<section>") == high
+        assert rows[3]["question_id"] in first_group and "首次退出概率 0.9" in first_group
+        assert all(row["question_id"] not in first_group for row in rows[1:3])
+        assert text.count('class="actual-error"') == 4
+
+
 def test_incompatible_caches_rejected_before_loading(pipeline, cfg):
     config, source, out, _, _, collect, extract, loads = pipeline
     before = out.read_bytes()
