@@ -1,127 +1,101 @@
-"""Command line entry point for all experiment stages."""
-from __future__ import annotations
-from typing import Optional, Union, List, Dict
-
+"""Stage commands for the adaptive early-exit pipeline."""
 import argparse
-from pathlib import Path
+from dataclasses import replace
 import json
-import sys
+from pathlib import Path
 
-from .analysis import candidate_rows, choose_threshold, failure_cases, pilot_summary, write_failure_html
+from .analysis import compare_policies, failure_cases, pilot_summary, write_failure_html
 from .config import ExperimentConfig
-from .io import read_jsonl, write_json, write_jsonl
+from .data import SOURCES, prepare_data
+from .features import extract_features_jsonl, write_table
+from .io import read_jsonl, unique_rows, write_json
 from .rollout import collect_jsonl
 
 
-def _config_from_args(args: argparse.Namespace) -> ExperimentConfig:
-    cfg = ExperimentConfig()
-    if args.config:
-        cfg = ExperimentConfig.load(args.config)
-    if getattr(args, "model_id", None): cfg.generation.model_id = args.model_id
-    if getattr(args, "max_new_tokens", None): cfg.generation.max_new_tokens = args.max_new_tokens
-    if getattr(args, "temperature", None) is not None: cfg.generation.temperature = args.temperature
-    if getattr(args, "top_p", None) is not None: cfg.generation.top_p = args.top_p
+def _config_from_args(args):
+    cfg = ExperimentConfig.load(args.config) if args.config else ExperimentConfig()
+    changes = {k: v for k, v in vars(args).items() if v is not None and k in vars(cfg.generation)}
+    cfg.generation = replace(cfg.generation, **changes)
     return cfg
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="early-exit", description="Hidden-state adaptive early-exit experiments")
+def build_parser():
+    parser = argparse.ArgumentParser(prog="early-exit", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("init-config", help="write a reproducible default config")
+    p = sub.add_parser("init-config")
     p.add_argument("--out", default="outputs/config.json")
-    p = sub.add_parser("collect", help="generate full rollouts and forced exits")
-    p.add_argument("--input", required=True)
+    p = sub.add_parser("prepare-data")
+    p.add_argument("--dataset", choices=SOURCES, required=True)
+    p.add_argument("--size", type=int, required=True)
+    p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", required=True)
-    p.add_argument("--config")
-    p.add_argument("--model-id")
-    p.add_argument("--max-new-tokens", type=int)
-    p.add_argument("--temperature", type=float)
-    p.add_argument("--top-p", type=float)
-    p.add_argument("--limit", type=int)
-    p.add_argument("--no-resume", action="store_true")
-    p.add_argument("--batch-size", type=int)
-    p.add_argument("--dry-run", action="store_true", help="validate input/config without loading a model")
-    p = sub.add_parser("extract-features", help="single-forward hidden states from cached token IDs")
-    p.add_argument("--input", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--config")
-    p.add_argument("--model-id")
-    p.add_argument("--dtype", default="float16")
-    p.add_argument("--device-map", default="auto")
-    p.add_argument("--limit", type=int)
-    p.add_argument("--no-resume", action="store_true")
-    p = sub.add_parser("pilot-summary", help="summarise cached pilot rollouts")
-    p.add_argument("--rollouts", required=True)
-    p.add_argument("--out", required=True)
-    p = sub.add_parser("candidate-table", help="flatten candidate labels for probe training")
-    p.add_argument("--rollouts", required=True)
-    p.add_argument("--out", required=True)
-    p = sub.add_parser("compare-policies", help="summarise full/fixed/probe policies")
-    p.add_argument("--rollouts", required=True)
-    p.add_argument("--predictions", required=True)
-    p.add_argument("--threshold", type=float, required=True)
-    p.add_argument("--fixed-fraction", type=float, default=0.5)
-    p.add_argument("--out", required=True)
-    p = sub.add_parser("failure-html", help="render cached failure cases")
-    p.add_argument("--rollouts", required=True)
-    p.add_argument("--predictions", required=True, help="JSON mapping question_id to probability list")
-    p.add_argument("--threshold", type=float, required=True)
-    p.add_argument("--out", required=True)
+    for cmd in ("collect", "extract-features"):
+        p = sub.add_parser(cmd)
+        p.add_argument("--input", required=True)
+        p.add_argument("--out", required=True)
+        p.add_argument("--config")
+        p.add_argument("--model-id")
+        p.add_argument("--revision")
+        p.add_argument("--dtype", choices=("float16", "float32", "bfloat16"))
+        p.add_argument("--device-map")
+        p.add_argument("--limit", type=int)
+        p.add_argument("--no-resume", action="store_true")
+        if cmd == "collect":
+            p.add_argument("--dry-run", action="store_true")
+            for arg in ("max-new-tokens", "exit-max-new-tokens", "batch-size", "forced-batch-size", "seed"):
+                p.add_argument("--" + arg, type=int)
+            p.add_argument("--temperature", type=float)
+            p.add_argument("--top-p", type=float)
+    for cmd in ("pilot-summary", "candidate-table", "compare-policies", "failure-html"):
+        p = sub.add_parser(cmd)
+        p.add_argument("--rollouts", required=True, nargs="+" if cmd == "pilot-summary" else None)
+        p.add_argument("--out", required=True)
+        if cmd in ("compare-policies", "failure-html"):
+            p.add_argument("--predictions", required=True, nargs="+" if cmd == "compare-policies" else None)
+            p.add_argument("--threshold", type=float, help="Override calibrated fold thresholds")
     return parser
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def _rows(path):
+    if not Path(path).is_file():
+        raise FileNotFoundError(path)
+    return list(read_jsonl(path))
+
+
+def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.command == "init-config":
         ExperimentConfig().save(args.out)
-        return 0
-    if args.command == "extract-features":
-        from .features import extract_features_jsonl
+    elif args.command == "prepare-data":
+        prepare_data(args.dataset, args.size, args.seed, args.out)
+    elif args.command in ("collect", "extract-features"):
         cfg = _config_from_args(args)
-        model_id = args.model_id or cfg.generation.model_id
-        try:
-            n = extract_features_jsonl(args.input, args.out, model_id, args.dtype, args.device_map, args.limit, not args.no_resume)
-        except Exception as exc:
-            print(f"extract-features failed: {exc}", file=sys.stderr)
-            return 2
-        print(json.dumps({"written": n, "out": args.out}, ensure_ascii=False))
-        return 0
-    if args.command == "collect":
-        cfg = _config_from_args(args)
-        if args.batch_size:
-            cfg.generation.batch_size = args.batch_size
-        if args.dry_run:
-            pending = list(read_jsonl(args.input))
-            print(json.dumps({"dry_run": True, "input_rows": len(pending), "model_id": cfg.generation.model_id, "batch_size": cfg.generation.batch_size}, ensure_ascii=False))
+        if getattr(args, "dry_run", False):
+            questions = unique_rows(_rows(args.input))
+            if not questions or any(not q.get("question") or "answer" not in q for q in questions.values()):
+                raise ValueError("Expected question_id, question, answer")
+            print(json.dumps(dict(input_rows=len(questions), config=cfg.to_dict())))
             return 0
-        cfg.save(Path(args.out).with_name("config.json"))
-        try:
-            n = collect_jsonl(args.input, args.out, cfg, args.limit, not args.no_resume, batch_size=cfg.generation.batch_size)
-        except Exception as exc:
-            print(f"collect failed: {exc}", file=sys.stderr)
-            return 2
-        print(json.dumps({"written": n, "out": args.out}, ensure_ascii=False))
-        return 0
-    rollouts = list(read_jsonl(args.rollouts))
-    if args.command == "pilot-summary":
-        write_json(args.out, pilot_summary(rollouts))
+        fn = collect_jsonl if args.command == "collect" else extract_features_jsonl
+        n = fn(args.input, args.out, cfg, args.limit, not args.no_resume)
+        print(json.dumps({"written": n, "out": args.out}))
+    elif args.command == "pilot-summary":
+        rows = [row for path in args.rollouts for row in _rows(path)]
+        write_json(args.out, pilot_summary(rows))
     elif args.command == "candidate-table":
-        write_jsonl(args.out, candidate_rows(rollouts))
+        write_table(_rows(args.rollouts), args.rollouts, args.out)
     elif args.command == "compare-policies":
-        from .analysis import compare_policies
-        try:
-            predictions = json.loads(Path(args.predictions).read_text(encoding="utf-8"))
-            write_json(args.out, compare_policies(rollouts, predictions, args.threshold, args.fixed_fraction))
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            print(f"compare-policies failed: {exc}", file=sys.stderr)
-            return 2
+        records = {}
+        for path in args.predictions:
+            predictions = _rows(path)
+            if not predictions or predictions[0]["feature"] in records:
+                raise ValueError("Expected a nonempty OOF JSONL per distinct probe")
+            records[predictions[0]["feature"]] = predictions
+        stats = compare_policies(_rows(args.rollouts), records, args.threshold)
+        write_json(args.out, stats)
     elif args.command == "failure-html":
-        try:
-            predictions = json.loads(Path(args.predictions).read_text(encoding="utf-8"))
-            write_failure_html(failure_cases(rollouts, predictions, args.threshold), args.out)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            print(f"failure-html failed: {exc}", file=sys.stderr)
-            return 2
+        cases = failure_cases(_rows(args.rollouts), _rows(args.predictions), args.threshold)
+        write_failure_html(cases, args.out)
     return 0
 
 
