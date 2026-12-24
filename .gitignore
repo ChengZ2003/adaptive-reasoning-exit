@@ -16,6 +16,7 @@ ENV/
 .conda/
 .python-version
 .direnv/
+.envrc
 
 # Secrets and local configuration
 .env
@@ -24,12 +25,33 @@ ENV/
 *.secret
 secrets/
 credentials/
+credentials*.json
+client_secret*.json
+service-account*.json
+service_account*.json
+secrets.json
+secrets.yaml
+secrets.yml
+secrets.toml
+token.json
+.aws/
+.ssh/
+.netrc
+.git-credentials
+.huggingface/
+.hf/
+id_rsa
+id_ed25519
 *.pem
 *.key
 *.p12
 *.pfx
 
 # Model weights and large ML artifacts
+models/
+weights/
+*_hidden_states/
+*_probe.json
 *.bin
 *.safetensors
 *.pt
@@ -51,6 +73,9 @@ outputs/*
 runs/
 artifacts/
 cache/
+.cache/
+hf_cache/
+wandb/
 checkpoints/
 logs/
 *.log
@@ -58,7 +83,7 @@ logs/
 
 # Generated datasets and rollout caches. Keep the small smoke fixture.
 *.jsonl
-!fixtures/*.jsonl
+!/fixtures/gsm8k_smoke.jsonl
 
 # Local/editor/system files
 .DS_Store
