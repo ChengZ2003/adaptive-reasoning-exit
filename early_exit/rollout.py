@@ -1,227 +1,147 @@
-"""Full rollout, candidate exits and hidden-state cache collection."""
-from __future__ import annotations
-
+"""Generate unpadded, token-exact full trajectories and batched forced exits."""
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Optional, Union, List, Dict
-import time
+import torch
 
-from .answer import answers_equal, extract_final_answer, extract_reference_answer
+from .answer import extract_reference_answer, grade
 from .candidates import find_candidates
-from .config import ExperimentConfig
-from .io import append_jsonl, existing_ids
+from .config import BUDGETS, ExperimentConfig
+from .io import append_jsonl, config_hash, pending_rows, read_jsonl, unique_rows
 from .modeling import load_causal_lm
-from .prompting import build_forced_answer_prompt, build_prompt
+from .prompting import build_prompt, forced_input
 
 
-def _generate(model: Any, tokenizer: Any, prompt: str, max_new_tokens: int, temperature: float, top_p: float) -> tuple[str, list[int], list[float], list[int]]:
-    import torch
-    encoded = tokenizer(prompt, return_tensors="pt", padding=True)
-    device = next(model.parameters()).device
-    encoded = {key: value.to(device) for key, value in encoded.items()}
-    do_sample = temperature > 0
-    kwargs: dict[str, Any] = {
-        **encoded,
-        "max_new_tokens": max_new_tokens,
-        "do_sample": do_sample,
-        "top_p": top_p,
-        "return_dict_in_generate": True,
-        "output_scores": True,
-        "pad_token_id": tokenizer.pad_token_id,
+def _decode(tok, ids):
+    return tok.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+
+def trim_generated(ids, eos, limit):
+    """Count the first EOS as generated, never count right padding."""
+    stops = {eos} if isinstance(eos, int) else set(eos)
+    for i, token in enumerate(ids):
+        if token in stops:
+            return ids[:i + 1], "eos"
+    if len(ids) != limit:
+        raise ValueError("Unrecognised generation stop without EOS or length limit")
+    return ids, "max_new_tokens"
+
+
+@torch.inference_mode()
+def _generate_batch(model, tok, prompts, cfg, forced=False):
+    g = cfg.generation
+    limit = g.exit_max_new_tokens if forced else g.max_new_tokens
+    width = max(map(len, prompts))
+    pad = tok.pad_token_id
+    inputs = torch.tensor([[pad] * (width - len(p)) + p for p in prompts], device=model.device)
+    mask = torch.tensor([[0] * (width - len(p)) + [1] * len(p) for p in prompts], device=model.device)
+    eos = model.generation_config.eos_token_id
+    if eos is None:
+        eos = tok.eos_token_id
+    sample = g.temperature > 0 and not forced
+    # The published generation config enables sampling. Reset its warpers for greedy runs.
+    options = dict(temperature=g.temperature, top_p=g.top_p, top_k=0) if sample else dict(temperature=1., top_p=1.)
+    sequences = model.generate(input_ids=inputs, attention_mask=mask, do_sample=sample,
+                               max_new_tokens=limit, pad_token_id=pad, eos_token_id=eos,
+                               return_dict_in_generate=False, output_scores=False, **options)
+    return [trim_generated(row, eos, limit) for row in sequences[:, width:].cpu().tolist()]
+
+
+def _assemble_rollout(item, prompt, ids, result, tok, cfg):
+    generated, reason = result
+    body = generated[:-1] if reason == "eos" else generated
+    close = tok.encode("</think>", add_special_tokens=False)
+    if len(close) != 1 or _decode(tok, close) != "</think>":
+        raise ValueError("Expected the single DeepSeek </think> token")
+    boundary = body.index(close[0]) if close[0] in body else len(body)
+    reasoning = _decode(tok, body[:boundary])
+    final_ids = body[boundary + 1:]
+    final = _decode(tok, final_ids)
+    raw = str(item["answer"])
+    dataset = item.get("dataset", "gsm8k")
+    reference = extract_reference_answer(raw if dataset.lower().startswith("gsm")
+                                         else str(item.get("standard_answer", raw)))
+    truncated = reason == "max_new_tokens"
+    answer, status = grade(final, reference, dataset, truncated, cfg.answer_tolerance)
+    candidates = find_candidates(reasoning, tok, token_ids=body[:boundary], **asdict(cfg.candidates))
+    suffix_ids = tok.encode(cfg.forced_exit_suffix, add_special_tokens=False)
+    if close[0] not in suffix_ids or tok.bos_token_id in suffix_ids:
+        raise ValueError("Forced suffix must close thinking without a BOS")
+    return {
+        "question_id": str(item["question_id"]), "question": item["question"],
+        "dataset": dataset, "split": item.get("split"), "exploratory": item.get("exploratory", False),
+        "raw_reference": raw, "reference_answer": reference,
+        "prompt": prompt, "prompt_token_ids": ids, "prompt_token_count": len(ids),
+        "generated_token_ids": generated, "generated_length": len(generated),
+        "raw_response": _decode(tok, body), "reasoning": reasoning, "final_segment": final,
+        "reasoning_token_count": boundary, "final_answer_token_count": len(final_ids),
+        "close_token_count": int(boundary < len(body)), "eos_token_count": int(reason == "eos"),
+        "termination_reason": reason, "truncated": truncated, "full_status": status,
+        "full_answer": answer, "full_correct": status == "correct",
+        "forced_exit_suffix": cfg.forced_exit_suffix, "suffix_token_ids": suffix_ids,
+        "suffix_token_count": len(suffix_ids), "candidates": [asdict(c) for c in candidates],
+        "forced_answers": [], "fixed_answers": [], "rollout_key": cfg.rollout_key(),
     }
-    if do_sample:
-        kwargs["temperature"] = temperature
-    with torch.inference_mode():
-        out = model.generate(**kwargs)
-    prompt_len = encoded["input_ids"].shape[1]
-    generated_ids = out.sequences[0, prompt_len:].detach().cpu().tolist()
-    text = tokenizer.decode(generated_ids, skip_special_tokens=True)
-    entropies: list[float] = []
-    if getattr(out, "scores", None):
-        for logits in out.scores:
-            probs = torch.softmax(logits[0].float(), dim=-1)
-            entropies.append(float((-(probs * torch.log(probs.clamp_min(1e-12))).sum()).item()))
-    prompt_ids = encoded["input_ids"][0].detach().cpu().tolist()
-    return text, generated_ids, entropies, prompt_ids
 
 
-def _generate_batch(model: Any, tokenizer: Any, prompts: list[str], max_new_tokens: int, temperature: float, top_p: float) -> list[tuple[str, list[int], list[float], list[int]]]:
-    """Generate a left-padded batch and return one tuple per prompt.
-
-    The generated suffix starts at the shared padded prompt width. Entropy is
-    recorded per batch row at each decoding step, so later candidate extraction
-    remains an online prefix operation.
-    """
-    import torch
-    if not prompts:
-        return []
-    encoded = tokenizer(prompts, return_tensors="pt", padding=True)
-    device = next(model.parameters()).device
-    encoded = {key: value.to(device) for key, value in encoded.items()}
-    do_sample = temperature > 0
-    kwargs: dict[str, Any] = {
-        **encoded,
-        "max_new_tokens": max_new_tokens,
-        "do_sample": do_sample,
-        "top_p": top_p,
-        "return_dict_in_generate": True,
-        "output_scores": True,
-        "pad_token_id": tokenizer.pad_token_id,
-    }
-    if do_sample:
-        kwargs["temperature"] = temperature
-    with torch.inference_mode():
-        out = model.generate(**kwargs)
-    prompt_width = encoded["input_ids"].shape[1]
-    batch_ids = out.sequences[:, prompt_width:].detach().cpu().tolist()
-    batch_entropy = [[] for _ in prompts]
-    for logits in getattr(out, "scores", []) or []:
-        probs = torch.softmax(logits.float(), dim=-1)
-        values = (-(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1)).detach().cpu().tolist()
-        for i, value in enumerate(values):
-            batch_entropy[i].append(float(value))
-    prompt_id_rows = []
-    for i in range(len(prompts)):
-        ids_row = encoded["input_ids"][i].detach().cpu().tolist()
-        mask = encoded.get("attention_mask")
-        mask_row = mask[i].detach().cpu().tolist() if mask is not None else [1] * len(ids_row)
-        prompt_id_rows.append([int(token_id) for token_id, keep in zip(ids_row, mask_row) if keep])
-    return [
-        (tokenizer.decode(ids, skip_special_tokens=True), ids, ent, prompt_id_rows[i])
-        for i, (ids, ent) in enumerate(zip(batch_ids, batch_entropy))
-    ]
+def _force_batch(rows, model, tok, cfg):
+    jobs = []
+    for row in rows:
+        natural = {c["token_index"]: c for c in row["candidates"]}
+        budgets = {b for b in BUDGETS if b <= row["reasoning_token_count"]}
+        for t in sorted(natural.keys() | budgets):
+            jobs.append((row, t, natural.get(t), t in budgets))
+    size = cfg.generation.forced_batch_size
+    for offset in range(0, len(jobs), size):
+        batch = jobs[offset:offset + size]
+        contexts = [forced_input(row["prompt_token_ids"], row["generated_token_ids"], t,
+                                 row["suffix_token_ids"]) for row, t, _, _ in batch]
+        results = _generate_batch(model, tok, contexts, cfg, forced=True)
+        for (row, t, candidate, fixed), (ids, reason) in zip(batch, results, strict=True):
+            text = _decode(tok, ids[:-1] if reason == "eos" else ids)
+            region = row["forced_exit_suffix"].split("</think>")[-1] + text
+            truncated = reason == "max_new_tokens"
+            answer, status = grade(region, row["reference_answer"], row["dataset"],
+                                   truncated, cfg.answer_tolerance)
+            result = dict(token_index=t, answer_text=text, answer=answer, status=status,
+                          correct=status == "correct", generated_token_ids=ids, generated_length=len(ids),
+                          termination_reason=reason, truncated=truncated,
+                          suffix_token_count=row["suffix_token_count"])
+            if candidate:
+                row["forced_answers"].append({**result, "candidate_id": candidate["candidate_id"]})
+            if fixed:
+                row["fixed_answers"].append({**result, "budget": t})
 
 
-def _forced_answer(model: Any, tokenizer: Any, question: str, prefix: str, cfg: ExperimentConfig) -> tuple[str, list[int]]:
-    prompt = build_forced_answer_prompt(question, prefix)
-    text, ids, _, _ = _generate(
-        model, tokenizer, prompt,
-        cfg.generation.exit_max_new_tokens,
-        0.0,
-        1.0,
-    )
-    return text, ids
+def collect_jsonl(input_path, out_path, cfg: ExperimentConfig, limit=None, resume=True):
+    from transformers import set_seed
 
-
-def _assemble_rollout(
-    question_id: str,
-    question: str,
-    reference_answer: str,
-    prompt: str,
-    reasoning: str,
-    generated_ids: list[int],
-    entropies: list[float],
-    prompt_token_ids: list[int],
-    tokenizer: Any,
-    model: Any,
-    cfg: ExperimentConfig,
-    extract_features: bool = False,
-) -> dict[str, Any]:
-    candidates = find_candidates(
-        reasoning, tokenizer,
-        cues=cfg.candidates.cues,
-        min_gap_tokens=cfg.candidates.min_gap_tokens,
-        max_candidates=cfg.candidates.max_candidates,
-        token_ids=generated_ids,
-    )
-    # Save the exact prompt IDs used by generation. Feature extraction can run in a
-    # later process without regenerating or retokenizing the rollout.
-    full_answer = extract_final_answer(reasoning)
-    row: dict[str, Any] = {
-        "question_id": str(question_id),
-        "question": question,
-        "reference_answer": extract_reference_answer(reference_answer),
-        "answer_parser_version": "numeric-boxed-v1",
-        "prompt": prompt,
-        "reasoning": reasoning,
-        "generated_token_ids": generated_ids,
-        "prompt_token_ids": list(map(int, prompt_token_ids)),
-        "generated_length": len(generated_ids),
-        "prompt_token_count": len(prompt_token_ids),
-        "entropy": entropies,
-        "feature_extraction_status": "pending" if not extract_features else "complete",
-        "full_answer": full_answer,
-        "full_correct": answers_equal(full_answer, reference_answer, cfg.answer_tolerance),
-        "truncated": len(generated_ids) >= cfg.generation.max_new_tokens,
-        "candidates": [asdict(candidate) for candidate in candidates],
-        "forced_answers": [],
-        "created_at": time.time(),
-        "config_version": cfg.version,
-    }
-    for candidate in candidates:
-        prefix = reasoning[:candidate.char_end]
-        forced_text, forced_ids = _forced_answer(model, tokenizer, question, prefix, cfg)
-        forced_answer = extract_final_answer(forced_text)
-        row["forced_answers"].append({
-            **asdict(candidate),
-            "answer_text": forced_text,
-            "answer": forced_answer,
-            "correct": answers_equal(forced_answer, reference_answer, cfg.answer_tolerance),
-            "generated_token_ids": forced_ids,
-        })
-    if extract_features:
-        from .features import extract_row_features
-        row = extract_row_features(row, tokenizer, model)
-    return row
-
-
-def collect_rollout(
-    question_id: str,
-    question: str,
-    reference_answer: str,
-    tokenizer: Any,
-    model: Any,
-    cfg: ExperimentConfig,
-    extract_features: bool = False,
-) -> dict[str, Any]:
-    prompt = build_prompt(question, tokenizer, cfg.prompt_style)
-    reasoning, generated_ids, entropies, prompt_token_ids = _generate(
-        model, tokenizer, prompt,
-        cfg.generation.max_new_tokens,
-        cfg.generation.temperature,
-        cfg.generation.top_p,
-    )
-    return _assemble_rollout(
-        question_id, question, reference_answer, prompt, reasoning,
-        generated_ids, entropies, prompt_token_ids, tokenizer, model, cfg, extract_features,
-    )
-
-
-def collect_jsonl(
-    input_path: Union[str, Path],
-    out_path: Union[str, Path],
-    cfg: ExperimentConfig,
-    limit: Optional[int] = None,
-    resume: bool = True,
-    extract_features: bool = False,
-    batch_size: int = 1,
-) -> int:
-    """Collect JSONL rows with optional left-padded full-generation batches."""
-    from .io import read_jsonl
-    tokenizer, model = load_causal_lm(cfg.generation.model_id, cfg.generation.dtype, cfg.generation.device_map)
-    done = existing_ids(out_path) if resume else set()
-    pending = []
-    for index, item in enumerate(read_jsonl(input_path)):
-        qid = str(item.get("question_id", item.get("id", index)))
-        if qid not in done:
-            pending.append((qid, str(item.get("question", item.get("problem", ""))), str(item.get("answer", item.get("reference_answer", "")))))
-        if limit is not None and len(pending) >= limit:
-            break
-    count = 0
-    batch_size = max(1, int(batch_size))
-    for offset in range(0, len(pending), batch_size):
-        batch = pending[offset:offset + batch_size]
-        prompts = [build_prompt(question, tokenizer, cfg.prompt_style) for _, question, _ in batch]
-        generated = _generate_batch(
-            model, tokenizer, prompts,
-            cfg.generation.max_new_tokens,
-            cfg.generation.temperature,
-            cfg.generation.top_p,
-        ) if len(batch) > 1 else [_generate(model, tokenizer, prompts[0], cfg.generation.max_new_tokens, cfg.generation.temperature, cfg.generation.top_p)]
-        for (qid, question, reference), prompt, result in zip(batch, prompts, generated):
-            reasoning, generated_ids, entropies, prompt_token_ids = result
-            row = _assemble_rollout(qid, question, reference, prompt, reasoning, generated_ids, entropies, prompt_token_ids, tokenizer, model, cfg, extract_features)
+    items = unique_rows(read_jsonl(input_path))
+    if not items or Path(input_path).resolve() == Path(out_path).resolve():
+        raise ValueError("Provide nonempty source data and a distinct rollout path")
+    keys = {qid: config_hash([cfg.rollout_key(), item]) for qid, item in items.items()}
+    pending = pending_rows(items, out_path, keys, resume)[:limit]
+    if not pending:
+        return 0
+    cfg.save(str(out_path) + ".config.json")
+    g = cfg.generation
+    tok, model = load_causal_lm(g)
+    for start in range(0, len(pending), g.batch_size):
+        batch = pending[start:start + g.batch_size]
+        prompts = [build_prompt(item["question"], tok, cfg) for item in batch]
+        if g.temperature > 0:
+            # HF samples from a shared generator. Per-question seeds survive partial
+            # batches and resuming a larger data subset from a smaller pilot.
+            generated = []
+            for item, (_, ids) in zip(batch, prompts, strict=True):
+                set_seed((g.seed + int(config_hash(item["question_id"]), 16)) % 2**32)
+                generated.extend(_generate_batch(model, tok, [ids], cfg))
+        else:
+            generated = _generate_batch(model, tok, [ids for _, ids in prompts], cfg)
+        rows = [_assemble_rollout(item, prompt, ids, result, tok, cfg)
+                for item, (prompt, ids), result in zip(batch, prompts, generated, strict=True)]
+        _force_batch(rows, model, tok, cfg)
+        for row in rows:
+            row["cache_key"] = keys[row["question_id"]]
+            row["model_dtype"] = str(model.dtype)
             append_jsonl(out_path, row)
-            done.add(qid)
-            count += 1
-    return count
+    return len(pending)
