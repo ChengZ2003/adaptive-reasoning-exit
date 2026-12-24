@@ -1,0 +1,11 @@
+# Colab / A100-L4 runtime dependencies. Local fixture tests intentionally need none.
+torch>=2.2
+transformers>=4.45
+datasets>=2.18
+numpy>=1.24
+scikit-learn>=1.3
+pytest>=8.0
+safetensors>=0.4
+accelerate>=0.30
+# Optional faster rollout generation
+# vllm>=0.6

@@ -1,0 +1,70 @@
+# Python caches and test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and local tooling
+.venv/
+venv/
+env/
+ENV/
+.conda/
+.python-version
+.direnv/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.secret
+secrets/
+credentials/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Model weights and large ML artifacts
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.gguf
+*.h5
+*.joblib
+*.pkl
+*.npz
+*.npy
+*.arrow
+*.parquet
+
+# Experiment outputs, caches, logs and generated reports
+outputs/*
+!outputs/.gitkeep
+runs/
+artifacts/
+cache/
+checkpoints/
+logs/
+*.log
+*.html
+
+# Generated datasets and rollout caches. Keep the small smoke fixture.
+*.jsonl
+!fixtures/*.jsonl
+
+# Local/editor/system files
+.DS_Store
+.vscode/
+.idea/
+
+# Course source material is kept locally but is not part of the code repository.
+*.pdf
+*.pptx
