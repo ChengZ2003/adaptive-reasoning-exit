@@ -8,6 +8,16 @@ def test_extract_boxed_and_gsm_marker():
     assert extract_reference_answer("steps\n#### 1,200") == "1,200"
 
 
+def test_markdown_answer_heading_preserves_the_expression():
+    assert grade("work\n**Answer:** 2", "2", "math500", False) == ("2", "correct")
+    assert grade("**Final Answer:** 2x", "2", "math500", False)[1] != "correct"
+    assert grade("**Answer:** 2 + 3", "2", "gsm8k", False)[1] == "parse_failed"
+    assert grade("**Answer:** The race took 223 seconds.", "223", "gsm8k", False)[1] == "parse_failed"
+    assert grade("**Answer:** 2", "2", "math500", True)[1] == "truncated"
+    assert extract_final_answer("**Answer:** 1\nAnswer: 2") == "2"
+    assert extract_final_answer(r"\boxed{1} **Answer:** 2") == "1"
+
+
 def test_numeric_fraction_percent():
     assert answers_equal("1/2", "0.5")
     assert answers_equal("50%", "0.5")
@@ -37,6 +47,11 @@ def test_grade_regions():
     (r"\boxed{12\text{ students}}", "12"),
     (r"\boxed{42\text{ marbles}}", "42"),
     (r"\boxed{1\,200}", "1200"),
+    (r"\boxed{\$1,\!350}", "1350"),
+    (r"\boxed{1,\!234,\!567.50}", "1234567.50"),
+    (r"\boxed{40\ \text{minutes}}", "40"),
+    (r"\boxed{800\ \text{words}}", "800"),
+    (r"\boxed{22.5\ \mathrm{hours}}", "22.5"),
     (r"1\,234\,567.50 tickets", "1234567.5"),
     ("18 children", "18"),
     ("12 notebooks", "12"),
@@ -52,6 +67,8 @@ def test_gsm_count_units_and_thousands(text, expected):
     r"12\text{ students} + 3", "12 students and 4 teachers", "12 x", "12x", "12m",
     r"12\text{ x}", "12 minus", "12 apples^2", "12 apples2", "12 + 0", "12 000", r"1\,2",
     "1 million", "12 thousands", "1 xyz", "12m^2", "1 squared", "1 alpha", "1 divided", "1 half",
+    r"1,\!23", r"1\!200", r"12\ 000", r"12\ \text{x}", r"12\ \text{words} + 3",
+    r"12,\!345\ \text{words} and 6", "** The team finished in 223 seconds",
 ])
 def test_gsm_does_not_discard_extra_terms_or_variables(text):
     assert grade(text, "12", "gsm8k", False)[1] == "parse_failed"
