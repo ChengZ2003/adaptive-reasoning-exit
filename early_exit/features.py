@@ -7,7 +7,8 @@ from pathlib import Path
 import torch
 
 from .config import DEPTHS
-from .io import append_jsonl, config_hash, pending_rows, read_json, read_jsonl, unique_rows, write_json, write_jsonl
+from .io import (append_jsonl, checked_model_dtype, config_hash, pending_rows, read_json, read_jsonl,
+                 unique_rows, write_json, write_jsonl)
 from .modeling import extract_batch_features, load_causal_lm
 
 
@@ -59,17 +60,23 @@ def extract_features_jsonl(input_path, out_path, cfg, limit=None, resume=True):
         raise ValueError("Provide nonempty rollouts and a distinct feature output")
     if any(r.get("rollout_key") != cfg.rollout_key() for r in source.values()):
         raise ValueError("Rollout configuration mismatch. Use its saved config.")
+    dtype = checked_model_dtype(source.values())
     keys = {qid: config_hash(["features-v2", row, DEPTHS]) for qid, row in source.items()}
-    pending = pending_rows(source, out, keys, resume)[:limit]
-    for row in read_jsonl(out):
+    pending, cached = pending_rows(source, out, keys, resume)
+    for row in cached.values():
+        if row.get("model_dtype") != dtype:
+            raise ValueError(f"Cached feature model_dtype differs from generation for {row['question_id']}")
         if row["candidates"] and not (out.parent / row["hidden_state_cache_file"]).is_file():
             raise ValueError("Missing cached tensor. Regenerate features with --no-resume.")
+    pending = pending[:limit]
     if not pending:
         return 0
     _, model = load_causal_lm(cfg.generation)
+    if dtype != str(model.dtype):
+        raise ValueError(f"Feature model dtype {model.dtype} differs from generation {dtype}")
+    if not resume:
+        write_jsonl(out, [])
     folder = out.parent / (out.stem + "_hidden_states")
-    if any(row["model_dtype"] != str(model.dtype) for row in pending):
-        raise ValueError("Feature model dtype differs from generation")
     size = cfg.generation.batch_size
     for start in range(0, len(pending), size):
         batch = pending[start:start + size]

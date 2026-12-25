@@ -6,7 +6,7 @@ import torch
 from .answer import extract_reference_answer, grade
 from .candidates import find_candidates
 from .config import ExperimentConfig
-from .io import append_jsonl, config_hash, pending_rows, read_jsonl, unique_rows
+from .io import append_jsonl, checked_model_dtype, config_hash, pending_rows, read_jsonl, unique_rows, write_jsonl
 from .modeling import load_causal_lm
 from .prompting import build_prompt, forced_input
 
@@ -129,12 +129,19 @@ def collect_jsonl(input_path, out_path, cfg: ExperimentConfig, limit=None, resum
     if not items or Path(input_path).resolve() == Path(out_path).resolve():
         raise ValueError("Provide nonempty source data and a distinct rollout path")
     keys = {qid: config_hash([cfg.rollout_key(), item]) for qid, item in items.items()}
-    pending = pending_rows(items, out_path, keys, resume)[:limit]
+    pending, cached = pending_rows(items, out_path, keys, resume)
+    cached_dtype = checked_model_dtype(cached.values())
+    pending = pending[:limit]
     if not pending:
         return 0
-    cfg.save(str(out_path) + ".config.json")
     g = cfg.generation
     tok, model = load_causal_lm(g)
+    if cached_dtype is not None and cached_dtype != str(model.dtype):
+        raise ValueError(f"Cached model_dtype {cached_dtype} differs from loaded {model.dtype}. "
+                         "Resume with the same precision or use a new output path.")
+    if not resume:
+        write_jsonl(out_path, [])
+    cfg.save(str(out_path) + ".config.json")
     for start in range(0, len(pending), g.batch_size):
         batch = pending[start:start + g.batch_size]
         prompts = [build_prompt(item["question"], tok, cfg) for item in batch]

@@ -79,12 +79,23 @@ def unique_rows(rows, key="question_id"):
     return result
 
 
+def checked_model_dtype(rows):
+    """Return the one actual model dtype in a cache, or None for an empty cache."""
+    expected = None
+    for row in rows:
+        dtype = row.get("model_dtype")
+        if not isinstance(dtype, str) or not dtype:
+            raise ValueError(f"Missing model_dtype for {row['question_id']}")
+        if expected is not None and dtype != expected:
+            raise ValueError(f"Mixed model_dtype for {row['question_id']}: {dtype} vs {expected}")
+        expected = dtype
+    return expected
+
+
 def pending_rows(rows, out_path, keys, resume):
-    """Validate the whole existing cache before appending anything."""
-    if not resume:
-        write_jsonl(out_path, [])
-    done = unique_rows(read_jsonl(out_path))
+    """Return pending and cached rows without touching output before dtype checks."""
+    done = unique_rows(read_jsonl(out_path)) if resume else {}
     for qid, row in done.items():
         if qid not in keys or row.get("cache_key") != keys[qid]:
             raise ValueError(f"Incompatible cache for {qid}. Use a new output path or --no-resume.")
-    return [row for qid, row in rows.items() if qid not in done]
+    return [row for qid, row in rows.items() if qid not in done], done

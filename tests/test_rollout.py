@@ -174,6 +174,41 @@ def test_real_tiny_generate_batch_matches_single_and_seeded_resume(tmp_path, cfg
     assert list(read_jsonl(first)) == list(read_jsonl(resumed))
 
 
+def test_resume_checks_actual_dtype_before_writing_or_generating(tmp_path, cfg, tok, scripted, monkeypatch):
+    monkeypatch.setattr("early_exit.rollout.load_causal_lm", lambda g: (tok, scripted))
+    source, out = tmp_path / "source", tmp_path / "rollouts"
+    config = tmp_path / "rollouts.config.json"
+    write_jsonl(source, [ITEM, dict(ITEM, question_id="g1")])
+    scripted.half()
+    assert collect_jsonl(source, out, cfg, limit=1) == 1
+    original = out.read_bytes(), config.read_bytes()
+    scripted.calls.clear()
+    scripted.bfloat16()
+    cfg.probe.epochs += 1  # Same rollout key, but a premature config write would be visible.
+    with pytest.raises(ValueError, match="dtype"):
+        collect_jsonl(source, out, cfg)
+    assert not scripted.calls and (out.read_bytes(), config.read_bytes()) == original
+    scripted.half()
+    assert collect_jsonl(source, out, cfg) == 1
+    assert [row["model_dtype"] for row in read_jsonl(out)] == ["torch.float16"] * 2
+
+
+@pytest.mark.parametrize("dtype", ["torch.bfloat16", None])
+def test_resume_validates_every_cached_rollout(tmp_path, cfg, tok, scripted, monkeypatch, dtype):
+    monkeypatch.setattr("early_exit.rollout.load_causal_lm", lambda g: (tok, scripted))
+    source, out = tmp_path / "source", tmp_path / "rollouts"
+    write_jsonl(source, [dict(ITEM, question_id=str(i)) for i in range(3)])
+    collect_jsonl(source, out, cfg, limit=2)
+    rows = list(read_jsonl(out))
+    rows[1]["model_dtype"] = dtype
+    write_jsonl(out, rows)
+    before = out.read_bytes()
+    scripted.calls.clear()
+    with pytest.raises(ValueError, match="dtype"):
+        collect_jsonl(source, out, cfg)
+    assert not scripted.calls and out.read_bytes() == before
+
+
 def test_truncated_forced_not_counted_correct(tok, cfg, scripted):
     prompt, ids = build_prompt("?", tok, cfg)
     output = tok.encode(r"Wait</think>\boxed{72}") + [tok.eos_token_id]

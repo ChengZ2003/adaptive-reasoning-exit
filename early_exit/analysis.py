@@ -8,7 +8,7 @@ import numpy as np
 from .features import checked_candidates
 from .io import atomic_write_text, unique_rows
 from .metrics import (DEFAULT_HIGH_CONFIDENCE, exit_cost, failure_counts, failure_group,
-                      full_result, outcome_rates, summarize_policy)
+                      full_result, outcome_rates, saving, summarize_policy)
 
 
 def pilot_summary(rollouts):
@@ -36,6 +36,7 @@ def _pilot_stats(rollouts):
     quantiles = {f"p{p}": float(v) for p, v in zip(percentiles, np.percentile(lengths, percentiles))}
     by_pos = defaultdict(list)
     first_token, first_rank = Counter(), Counter()
+    earliest_thinking = 0
     flips = dict(always_correct=0, delayed_correct=0, correct_then_wrong=0, always_wrong=0, no_candidates=0)
     oracle, short_oracle = {}, {}
     for row in rollouts:
@@ -44,10 +45,12 @@ def _pilot_stats(rollouts):
             by_pos[rank].append(item["correct"])
         first = next((i for i, x in enumerate(labels) if x["correct"]), None)
         if first is None:
+            earliest_thinking += row["reasoning_token_count"]
             first_token["none"] += 1
             first_rank["none"] += 1
             flips["always_wrong" if labels else "no_candidates"] += 1
         else:
+            earliest_thinking += labels[first]["token_index"]
             first_token[str(labels[first]["token_index"])] += 1
             first_rank[str(first + 1)] += 1
             if any(not x["correct"] for x in labels[first + 1:]):
@@ -71,6 +74,7 @@ def _pilot_stats(rollouts):
         "candidate_coverage": sum(bool(r["candidates"]) for r in rollouts) / n,
         "candidate_count_distribution": Counter(str(len(r["candidates"])) for r in rollouts),
         "first_correct_token_distribution": first_token, "first_correct_rank_distribution": first_rank,
+        "earliest_correct_thinking_saving": saving(earliest_thinking, sum(lengths)),
         "correctness_flip_counts": flips,
         "truncation_rate": sum(r["truncated"] for r in rollouts) / n,
         "full_status_counts": Counter(r["full_status"] for r in rollouts),

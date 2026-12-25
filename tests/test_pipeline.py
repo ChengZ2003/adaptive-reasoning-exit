@@ -161,6 +161,59 @@ def test_incompatible_caches_rejected_before_loading(pipeline, cfg):
     assert out.read_bytes() == before and len(loads) == 4
 
 
+def test_feature_resume_validates_cached_and_pending_dtypes(pipeline, scripted):
+    _, _, out, features, _, _, extract, loads = pipeline
+    rows = list(read_jsonl(out))
+    cached = next(read_jsonl(features))
+    write_jsonl(features, [cached])
+    before = features.read_bytes()
+    previous_loads = len(loads)
+    # A previous run extracted the first FP32 row. All pending rows match the new model.
+    scripted.bfloat16()
+    for row in rows[1:]:
+        row["model_dtype"] = str(scripted.dtype)
+    write_jsonl(out, rows)
+    with pytest.raises(ValueError, match="dtype"):
+        run(*extract, "--limit", 1)
+    assert len(loads) == previous_loads and features.read_bytes() == before
+
+    # Homogeneous input still has to match the actual model loaded for extraction.
+    for row in rows:
+        row["model_dtype"] = "torch.float32"
+    write_jsonl(out, rows)
+    for args in ((), ("--no-resume",)):
+        with pytest.raises(ValueError, match="dtype"):
+            run(*extract, *args)
+        assert features.read_bytes() == before
+    scripted.float()
+    run(*extract)
+    assert len(list(read_jsonl(features))) == len(rows)
+    assert next(read_jsonl(features)) == cached
+
+
+def test_feature_dtype_check_covers_rows_beyond_limit(pipeline, tmp_path):
+    _, _, out, _, _, _, extract, loads = pipeline
+    rows = list(read_jsonl(out))
+    del rows[-1]["model_dtype"]
+    write_jsonl(out, rows)
+    fresh = tmp_path / "fresh.jsonl"
+    previous_loads = len(loads)
+    with pytest.raises(ValueError, match="dtype"):
+        run(*extract[:-1], fresh, "--limit", 1)
+    assert len(loads) == previous_loads and not fresh.exists()
+
+
+def test_feature_cache_dtype_checked_even_when_complete(pipeline):
+    _, _, _, features, _, _, extract, loads = pipeline
+    rows = list(read_jsonl(features))
+    rows[-1]["model_dtype"] = "torch.float16"
+    write_jsonl(features, rows)
+    before, previous_loads = features.read_bytes(), len(loads)
+    with pytest.raises(ValueError, match="dtype"):
+        run(*extract)
+    assert features.read_bytes() == before and len(loads) == previous_loads
+
+
 def test_table_in_symlinked_directory_loads_cached_tensors(pipeline, tmp_path):
     features = pipeline[3]
     target = tmp_path / "nested" / "tables"

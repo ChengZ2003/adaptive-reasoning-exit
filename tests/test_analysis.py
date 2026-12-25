@@ -41,6 +41,24 @@ def test_oracle_min_cost_and_full_incorrect_fallback():
     assert pilot_summary(rows)["oracle"]["generated_tokens"] == 3130
 
 
+def test_earliest_correct_thinking_saving_is_independent_of_oracle():
+    # Earliest correct at 20 costs more than finishing. Oracle prefers the later 40.
+    a = question("a", points=((40, True, 3), (20, True, 60), (10, False, 2)), length=65)
+    b = question("b", full=False, points=((30, True, 4),), length=105)
+    c = question("c", points=(), length=205)
+    d = question("d", points=((10, False, 2),), length=45)
+    c["dataset"] = d["dataset"] = "math500"
+    stats = pilot_summary([a, b, c, d])
+    assert stats["earliest_correct_thinking_saving"] == pytest.approx((40 + 70) / 400)
+    assert stats["by_dataset"]["gsm8k"]["earliest_correct_thinking_saving"] == pytest.approx(110 / 160)
+    assert stats["by_dataset"]["math500"]["earliest_correct_thinking_saving"] == 0
+    assert stats["thinking_oracle_saving"] == pytest.approx({"full_native": 20 / 400, "full_short": 20 / 400})
+
+
+def test_earliest_correct_thinking_saving_zero_denominator():
+    assert pilot_summary([question(points=(), length=5)])["earliest_correct_thinking_saving"] is None
+
+
 def test_replay_charges_and_grades_non_exits_against_each_baseline():
     a = question(points=((50, False, 6),), length=200, budgets=(50,))
     b = question("b", points=(), length=100, budgets=(50,))

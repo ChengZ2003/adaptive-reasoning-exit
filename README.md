@@ -67,6 +67,8 @@ python -m early_exit pilot-summary --rollouts outputs/gsm/rollouts.jsonl outputs
 
 摘要顶层汇总全部题目，`by_dataset` 分别给出两套数据的结果。先看思考长度分位数、每题候选数、首次答对的 token 位置、正确性翻转、各序号准确率和判分状态，再看 `thinking_oracle_saving` 与 `total_oracle_saving`。两项均分 `full_native` 和 `full_short`，可区分缩短思考和缩短最终回答的贡献。混合汇总中的 `fixed_policies` 只比较所有题共同配置的预算，各数据集保留自己的预算。
 
+`earliest_correct_thinking_saving` 单独衡量在最早答对的自然候选处停止能省多少思考。分母为组内全部题的原始思考 token 总数。无正确候选的题贡献零节省，分母为零时返回 `null`。该指标不要求完整回答正确，也不比较回答成本。
+
 ## 4. 开发集、特征与探针
 
 GSM8K 从 30 题扩到 300 题。特征阶段会复用 Smoke 阶段已经提取的张量。`candidate-table` 读取带特征索引的 `features.jsonl`。每行只有一个自然候选的索引、标签和熵，配套的 `.questions.json` 保存全部题目，包括无候选题。保留相对路径及 `features_hidden_states/` 下的二进制文件。
@@ -102,6 +104,7 @@ python -m early_exit failure-html --rollouts outputs/gsm/features.jsonl \
 ## 缓存与续跑
 
 - 在中断的阶段重复同一条命令。`--limit` 只限制本轮新增题数。完整缓存命中时不会加载模型。上面的 GSM8K 缓存只按 5 → 30 → 300 扩充，扩充后需要重做小规模阶段时请使用单独目录。
+- 跨 GPU 续跑时，即使 `rollout_key` 相同，T4 和 L4/A100 上的实际精度仍可能不同。`collect` 追加前核对全部已有记录的 `model_dtype` 和实际加载的模型精度。`extract-features` 检查全部输入，包括已有特征和本轮 `--limit` 以外的题。精度冲突会在写入前中止。请用原配置和相同实际精度续跑，或在新目录重新采集。
 - `rollout-v3` 按整题缓存。模型版本、生成配置、提示、注入后缀、候选策略和 `fixed_budgets` 进入 `rollout_key`，再结合逐题输入校验。旧 Smoke 缓存缺少 Full-Short，请保留原件，在新目录重新采集。更改候选或预算也需重新采集。配置不符或当前输入缺少已缓存的题会报错。`--no-resume` 会重新初始化指定输出。使用 CLI 覆盖采集参数时，可把 `rollouts.jsonl.config.json` 直接作为提取配置。
 - 修改探针或评估阈值可以从训练或回放阶段开始。避免多个进程同时写同一 JSONL。保存实验目录时连同配置、源信息、二进制张量与清单一起保留。
 - 前版已在 T4 上完成 5 题 Smoke。新版的 Full-Short、候选覆盖率与 GPU 性能仍需验证。OOF 是开发集诊断，GSM8K test 留待后续独立评估。
