@@ -6,12 +6,26 @@ import torch
 from early_exit.candidates import find_candidates
 from early_exit.config import CandidateConfig
 from early_exit.io import read_jsonl, write_jsonl
-from early_exit.modeling import extract_forward_features
+from early_exit.modeling import extract_batch_features, extract_forward_features, model_dtype
 from early_exit.prompting import build_prompt
 from early_exit.rollout import (_assemble_rollout, _force_batch, _generate_batch,
                                 collect_jsonl, trim_generated)
 
 ITEM = dict(question_id="g0", question="How many?", answer="Natalia sold 48/2 = 24 clips.\n#### 72")
+
+
+@pytest.mark.parametrize("cuda,native,expected", [(False, False, torch.float32),
+                                                 (True, False, torch.float16),
+                                                 (True, True, torch.bfloat16)])
+def test_bfloat16_requires_native_support(monkeypatch, cuda, native, expected):
+    def supports(*, including_emulation=True):
+        assert cuda and including_emulation is False
+        return native
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", supports)
+    assert model_dtype("bfloat16") == expected
+    assert model_dtype("float32") == torch.float32
 
 
 def test_template_single_bos_and_exact_continuations(tok, cfg, scripted, tmp_path, monkeypatch):
@@ -26,15 +40,21 @@ def test_template_single_bos_and_exact_continuations(tok, cfg, scripted, tmp_pat
     assert first["full_correct"] and first["full_status"] == "correct"
     assert [x["correct"] for x in first["forced_answers"]] == [False, True]
     assert first["forced_answers"][1]["answer_text"] == "72}"
-    assert len(scripted.calls[1]) == 2
-    for context, point in zip(scripted.calls[1], first["candidates"], strict=True):
+    assert len(scripted.calls[1]) == 4
+    for context, point in zip(scripted.calls[1][:2], first["candidates"], strict=True):
         t = point["token_index"]
         assert context == first["prompt_token_ids"] + first["generated_token_ids"][:t] + first["suffix_token_ids"]
         assert tok.decode(first["generated_token_ids"][:t]) == first["reasoning"][:point["char_end"]]
         assert context.count(tok.bos_token_id) == 1
     assert second["candidates"] == [] and "Wait" in second["final_segment"]
     assert second["generated_length"] < first["generated_length"]
-    for row in (first, second):
+    assert first["full_short_correct"] and first["full_short_answer"] == "72"
+    assert second["full_correct"] and second["full_short_status"] == "incorrect"
+    for row, context in zip((first, second), scripted.calls[1][2:], strict=True):
+        t = row["reasoning_token_count"]
+        assert row["full_short_applicable"] and row["full_short_generated_length"] == 4
+        assert context == row["prompt_token_ids"] + row["generated_token_ids"][:t] + row["suffix_token_ids"]
+        assert tok.decode(context).count("</think>") == 1
         assert row["generated_length"] == row["reasoning_token_count"] + row["final_answer_token_count"] + 2
         assert row["termination_reason"] == "eos" and not row["truncated"]
 
@@ -54,7 +74,7 @@ def test_mixed_lengths_eos_pad_same_and_list(cfg, tiny, tok, monkeypatch):
 
 
 @pytest.mark.parametrize("termination", ["max_new_tokens", "eos"])
-def test_no_final_region_never_grades_draft(termination, tok, cfg):
+def test_no_final_region_never_grades_draft(termination, tok, cfg, scripted):
     prompt, ids = build_prompt("?", tok, cfg)
     output = tok.encode(r"draft: \boxed{72}")
     if termination == "eos":
@@ -62,6 +82,10 @@ def test_no_final_region_never_grades_draft(termination, tok, cfg):
     row = _assemble_rollout(ITEM, prompt, ids, (output, termination), tok, cfg)
     assert not row["full_correct"] and not row["full_answer"]
     assert row["full_status"] == ("truncated" if termination == "max_new_tokens" else "parse_failed")
+    _force_batch([row], scripted, tok, cfg)
+    assert not scripted.calls and not row["full_short_applicable"]
+    assert row["full_short_answer"] is row["full_short_correct"] is row["full_short_status"] is None
+    assert row["full_short_generated_length"] is None
 
 
 def test_exact_budgets_share_only_coincident_generations(tok, cfg, scripted):
@@ -71,7 +95,31 @@ def test_exact_budgets_share_only_coincident_generations(tok, cfg, scripted):
     _force_batch([row], scripted, tok, cfg)
     assert [x["token_index"] for x in row["fixed_answers"]] == [256, 512]
     assert [x["token_index"] for x in row["forced_answers"]] == [256]
-    assert len(scripted.calls[0]) == 2
+    assert len(scripted.calls[0]) == 3
+
+
+def test_full_short_shares_end_with_custom_budget_and_natural_candidate(tok, cfg, scripted):
+    cfg.fixed_budgets = [4, 10]
+    prompt, ids = build_prompt("?", tok, cfg)
+    output = tok.encode("Wait</think> unfinished")
+    row = _assemble_rollout(ITEM, prompt, ids, (output, "max_new_tokens"), tok, cfg)
+    _force_batch([row], scripted, tok, cfg)
+    assert row["truncated"] and row["full_short_applicable"] and row["fixed_budgets"] == [4, 10]
+    assert scripted.calls == [[ids + output[:4] + row["suffix_token_ids"]]]
+    fixed, = row["fixed_answers"]
+    natural, = row["forced_answers"]
+    assert fixed["budget"] == natural["token_index"] == 4
+    assert fixed["generated_token_ids"] == natural["generated_token_ids"] == row["full_short_generated_token_ids"]
+
+
+def test_immediate_close_is_applicable_without_any_candidates(tok, cfg, scripted):
+    prompt, ids = build_prompt("?", tok, cfg)
+    output = tok.encode("</think>72") + [tok.eos_token_id]
+    row = _assemble_rollout(ITEM, prompt, ids, (output, "eos"), tok, cfg)
+    _force_batch([row], scripted, tok, cfg)
+    assert scripted.calls == [[ids + row["suffix_token_ids"]]]
+    assert row["full_short_applicable"] and row["full_short_status"] == "incorrect"
+    assert not row["forced_answers"] and not row["fixed_answers"]
 
 
 def test_online_spacing_and_utf8(tok):
@@ -99,6 +147,16 @@ def test_forward_matches_prefix_next_token(tiny):
         assert entropy[k] == pytest.approx(expected.item(), abs=2e-6)
 
 
+def test_batched_features_match_individual_mixed_length_forwards(tiny):
+    inputs = [([3, 1, 9], [1]), ([3, 10, 2, 4, 5, 7, 8, 8, 9], [3, 6])]
+    batch = extract_batch_features(tiny, inputs)
+    for (vectors, entropy), (ids, positions) in zip(batch, inputs, strict=True):
+        ref, expected = extract_forward_features(tiny, ids, positions)
+        torch.testing.assert_close(vectors, ref, atol=1e-3, rtol=1e-3)
+        assert vectors.untyped_storage().nbytes() == vectors.numel() * vectors.element_size()
+        assert entropy == pytest.approx(expected, abs=2e-6)
+
+
 def test_real_tiny_generate_batch_matches_single_and_seeded_resume(tmp_path, cfg, tok, tiny, monkeypatch):
     # Use actual transformers.generate, with the CPU random Qwen2 fixture.
     cfg.generation.max_new_tokens = 6
@@ -116,6 +174,41 @@ def test_real_tiny_generate_batch_matches_single_and_seeded_resume(tmp_path, cfg
     assert list(read_jsonl(first)) == list(read_jsonl(resumed))
 
 
+def test_resume_checks_actual_dtype_before_writing_or_generating(tmp_path, cfg, tok, scripted, monkeypatch):
+    monkeypatch.setattr("early_exit.rollout.load_causal_lm", lambda g: (tok, scripted))
+    source, out = tmp_path / "source", tmp_path / "rollouts"
+    config = tmp_path / "rollouts.config.json"
+    write_jsonl(source, [ITEM, dict(ITEM, question_id="g1")])
+    scripted.half()
+    assert collect_jsonl(source, out, cfg, limit=1) == 1
+    original = out.read_bytes(), config.read_bytes()
+    scripted.calls.clear()
+    scripted.bfloat16()
+    cfg.probe.epochs += 1  # Same rollout key, but a premature config write would be visible.
+    with pytest.raises(ValueError, match="dtype"):
+        collect_jsonl(source, out, cfg)
+    assert not scripted.calls and (out.read_bytes(), config.read_bytes()) == original
+    scripted.half()
+    assert collect_jsonl(source, out, cfg) == 1
+    assert [row["model_dtype"] for row in read_jsonl(out)] == ["torch.float16"] * 2
+
+
+@pytest.mark.parametrize("dtype", ["torch.bfloat16", None])
+def test_resume_validates_every_cached_rollout(tmp_path, cfg, tok, scripted, monkeypatch, dtype):
+    monkeypatch.setattr("early_exit.rollout.load_causal_lm", lambda g: (tok, scripted))
+    source, out = tmp_path / "source", tmp_path / "rollouts"
+    write_jsonl(source, [dict(ITEM, question_id=str(i)) for i in range(3)])
+    collect_jsonl(source, out, cfg, limit=2)
+    rows = list(read_jsonl(out))
+    rows[1]["model_dtype"] = dtype
+    write_jsonl(out, rows)
+    before = out.read_bytes()
+    scripted.calls.clear()
+    with pytest.raises(ValueError, match="dtype"):
+        collect_jsonl(source, out, cfg)
+    assert not scripted.calls and out.read_bytes() == before
+
+
 def test_truncated_forced_not_counted_correct(tok, cfg, scripted):
     prompt, ids = build_prompt("?", tok, cfg)
     output = tok.encode(r"Wait</think>\boxed{72}") + [tok.eos_token_id]
@@ -125,3 +218,5 @@ def test_truncated_forced_not_counted_correct(tok, cfg, scripted):
     item = row["forced_answers"][0]
     assert item["truncated"] and not item["correct"] and item["status"] == "truncated"
     assert item["generated_length"] == 2 and item["answer_text"] == "71"
+    assert row["full_short_status"] == "truncated" and not row["full_short_correct"]
+    assert row["full_short_generated_token_ids"] == item["generated_token_ids"]

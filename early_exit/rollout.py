@@ -5,8 +5,8 @@ import torch
 
 from .answer import extract_reference_answer, grade
 from .candidates import find_candidates
-from .config import BUDGETS, ExperimentConfig
-from .io import append_jsonl, config_hash, pending_rows, read_jsonl, unique_rows
+from .config import ExperimentConfig
+from .io import append_jsonl, checked_model_dtype, config_hash, pending_rows, read_jsonl, unique_rows, write_jsonl
 from .modeling import load_causal_lm
 from .prompting import build_prompt, forced_input
 
@@ -77,9 +77,13 @@ def _assemble_rollout(item, prompt, ids, result, tok, cfg):
         "close_token_count": int(boundary < len(body)), "eos_token_count": int(reason == "eos"),
         "termination_reason": reason, "truncated": truncated, "full_status": status,
         "full_answer": answer, "full_correct": status == "correct",
+        "full_short_applicable": boundary < len(body),
+        "full_short_answer": None, "full_short_correct": None, "full_short_status": None,
+        "full_short_generated_length": None,
         "forced_exit_suffix": cfg.forced_exit_suffix, "suffix_token_ids": suffix_ids,
         "suffix_token_count": len(suffix_ids), "candidates": [asdict(c) for c in candidates],
-        "forced_answers": [], "fixed_answers": [], "rollout_key": cfg.rollout_key(),
+        "forced_answers": [], "fixed_answers": [], "fixed_budgets": cfg.fixed_budgets.copy(),
+        "rollout_key": cfg.rollout_key(),
     }
 
 
@@ -87,16 +91,18 @@ def _force_batch(rows, model, tok, cfg):
     jobs = []
     for row in rows:
         natural = {c["token_index"]: c for c in row["candidates"]}
-        budgets = {b for b in BUDGETS if b <= row["reasoning_token_count"]}
-        for t in sorted(natural.keys() | budgets):
-            jobs.append((row, t, natural.get(t), t in budgets))
+        end = row["reasoning_token_count"]
+        budgets = {b for b in row["fixed_budgets"] if b <= end}
+        short = {end} if row["full_short_applicable"] else set()
+        for t in sorted(natural.keys() | budgets | short):
+            jobs.append((row, t, natural.get(t), t in budgets, t in short))
     size = cfg.generation.forced_batch_size
     for offset in range(0, len(jobs), size):
         batch = jobs[offset:offset + size]
         contexts = [forced_input(row["prompt_token_ids"], row["generated_token_ids"], t,
-                                 row["suffix_token_ids"]) for row, t, _, _ in batch]
+                                 row["suffix_token_ids"]) for row, t, *_ in batch]
         results = _generate_batch(model, tok, contexts, cfg, forced=True)
-        for (row, t, candidate, fixed), (ids, reason) in zip(batch, results, strict=True):
+        for (row, t, candidate, fixed, short), (ids, reason) in zip(batch, results, strict=True):
             text = _decode(tok, ids[:-1] if reason == "eos" else ids)
             region = row["forced_exit_suffix"].split("</think>")[-1] + text
             truncated = reason == "max_new_tokens"
@@ -110,6 +116,10 @@ def _force_batch(rows, model, tok, cfg):
                 row["forced_answers"].append({**result, "candidate_id": candidate["candidate_id"]})
             if fixed:
                 row["fixed_answers"].append({**result, "budget": t})
+            if short:
+                for key in ("answer", "correct", "status", "generated_length", "generated_token_ids",
+                            "answer_text", "termination_reason"):
+                    row[f"full_short_{key}"] = result[key]
 
 
 def collect_jsonl(input_path, out_path, cfg: ExperimentConfig, limit=None, resume=True):
@@ -119,12 +129,19 @@ def collect_jsonl(input_path, out_path, cfg: ExperimentConfig, limit=None, resum
     if not items or Path(input_path).resolve() == Path(out_path).resolve():
         raise ValueError("Provide nonempty source data and a distinct rollout path")
     keys = {qid: config_hash([cfg.rollout_key(), item]) for qid, item in items.items()}
-    pending = pending_rows(items, out_path, keys, resume)[:limit]
+    pending, cached = pending_rows(items, out_path, keys, resume)
+    cached_dtype = checked_model_dtype(cached.values())
+    pending = pending[:limit]
     if not pending:
         return 0
-    cfg.save(str(out_path) + ".config.json")
     g = cfg.generation
     tok, model = load_causal_lm(g)
+    if cached_dtype is not None and cached_dtype != str(model.dtype):
+        raise ValueError(f"Cached model_dtype {cached_dtype} differs from loaded {model.dtype}. "
+                         "Resume with the same precision or use a new output path.")
+    if not resume:
+        write_jsonl(out_path, [])
+    cfg.save(str(out_path) + ".config.json")
     for start in range(0, len(pending), g.batch_size):
         batch = pending[start:start + g.batch_size]
         prompts = [build_prompt(item["question"], tok, cfg) for item in batch]

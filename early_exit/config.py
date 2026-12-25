@@ -8,7 +8,7 @@ from .io import config_hash, write_json
 MODEL_ID = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
 REVISION = "ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562"
 DEPTHS = ("0.25", "0.50", "0.75", "1.00")
-BUDGETS = (256, 512, 1024)
+ROLLOUT_VERSION = "rollout-v3"
 CUES = ("wait", "hmm", "alternatively", "let's check", "let us check", "double check", "double-check")
 
 
@@ -64,11 +64,30 @@ class ProbeConfig:
 class ExperimentConfig:
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     candidates: CandidateConfig = field(default_factory=CandidateConfig)
+    fixed_budgets: list[int] = field(default_factory=lambda: [256, 512, 1024])
     probe: ProbeConfig = field(default_factory=ProbeConfig)
     prompt: str = "Solve the problem step by step and put your final answer in \\boxed{}.\n\n{question}"
     forced_exit_suffix: str = "\n</think>\n\nTherefore, the final answer is \\boxed{"
     answer_tolerance: float = 1e-6
-    version: str = "rollout-v2"
+    version: str = ROLLOUT_VERSION
+
+    def __post_init__(self):
+        if self.version != ROLLOUT_VERSION:
+            raise ValueError("Incompatible rollout version. Run init-config and recollect in a new directory.")
+        if (not isinstance(self.fixed_budgets, list)
+                or any(type(b) is not int or b < 1 for b in self.fixed_budgets)
+                or len(set(self.fixed_budgets)) != len(self.fixed_budgets)):
+            raise ValueError("fixed_budgets must be a list of distinct positive integers")
+
+    @classmethod
+    def pilot(cls, dataset):
+        if dataset == "gsm8k":
+            return cls(candidates=CandidateConfig(min_start_tokens=32, min_gap_tokens=24,
+                                                  max_candidates=6, earliest_tokens=[]),
+                       fixed_budgets=[64, 128, 256, 512])
+        if dataset == "math500":
+            return cls()
+        raise ValueError(f"Unknown pilot dataset: {dataset}")
 
     def to_dict(self):
         return asdict(self)
@@ -76,7 +95,7 @@ class ExperimentConfig:
     def rollout_key(self):
         settings = self.to_dict()
         del settings["probe"]
-        return config_hash([settings, BUDGETS, "token-prefix-v2"])
+        return config_hash(settings)
 
     def save(self, path):
         write_json(path, self.to_dict())

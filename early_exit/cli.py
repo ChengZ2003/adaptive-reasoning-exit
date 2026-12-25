@@ -14,7 +14,10 @@ from .rollout import collect_jsonl
 
 
 def _config_from_args(args):
-    cfg = ExperimentConfig.load(args.config) if args.config else ExperimentConfig()
+    if args.command == "init-config":
+        cfg = ExperimentConfig.pilot(args.preset)
+    else:
+        cfg = ExperimentConfig.load(args.config) if args.config else ExperimentConfig()
     changes = {k: v for k, v in vars(args).items() if v is not None and k in vars(cfg.generation)}
     cfg.generation = replace(cfg.generation, **changes)
     return cfg
@@ -25,6 +28,9 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("init-config")
     p.add_argument("--out", default="outputs/config.json")
+    p.add_argument("--preset", choices=SOURCES, default="math500")
+    p.add_argument("--batch-size", type=int)
+    p.add_argument("--forced-batch-size", type=int)
     p = sub.add_parser("prepare-data")
     p.add_argument("--dataset", choices=SOURCES, required=True)
     p.add_argument("--size", type=int, required=True)
@@ -68,7 +74,7 @@ def _rows(path):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.command == "init-config":
-        ExperimentConfig().save(args.out)
+        _config_from_args(args).save(args.out)
     elif args.command == "prepare-data":
         prepare_data(args.dataset, args.size, args.seed, args.out)
     elif args.command in ("collect", "extract-features"):

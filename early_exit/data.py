@@ -32,8 +32,8 @@ def sample_rows(data, dataset, size, seed):
 
 def prepare_data(dataset, size, seed, out):
     from huggingface_hub import hf_hub_download
-    if size not in ((5, 30, 300) if dataset == "gsm8k" else (20,)):
-        raise ValueError("Use GSM8K 5/30/300 or exploratory MATH-500 20")
+    if size < 1:
+        raise ValueError("Invalid sample size")
     repo, revision, filename = SOURCES[dataset]
     path = hf_hub_download(repo, filename, repo_type="dataset", revision=revision)
     if dataset == "gsm8k":

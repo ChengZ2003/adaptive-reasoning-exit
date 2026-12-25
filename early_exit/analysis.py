@@ -2,42 +2,86 @@
 from collections import Counter, defaultdict
 from html import escape
 import math
-from statistics import median
 
-from .config import BUDGETS
+import numpy as np
+
 from .features import checked_candidates
 from .io import atomic_write_text, unique_rows
 from .metrics import (DEFAULT_HIGH_CONFIDENCE, exit_cost, failure_counts, failure_group,
-                      outcome_rates, summarize_policy)
+                      full_result, outcome_rates, saving, summarize_policy)
 
 
 def pilot_summary(rollouts):
     if not rollouts:
         raise ValueError("Empty pilot")
-    unique_rows(rollouts)
-    lengths = [r["generated_length"] for r in rollouts]
+    groups = defaultdict(list)
+    for row in rollouts:
+        groups[row["dataset"]].append(row)
+    by_dataset = {name: _pilot_stats(rows) for name, rows in groups.items()}
+    overall = next(iter(by_dataset.values())) if len(groups) == 1 else _pilot_stats(rollouts)
+    return {**overall, "by_dataset": by_dataset}
+
+
+def _oracle_choice(row, labels, short):
+    correct, cost, _ = full_result(row, short)
+    eligible = (x for x in labels if correct and x["correct"] and exit_cost(x) < cost)
+    return min(eligible, key=exit_cost, default=None)
+
+
+def _pilot_stats(rollouts):
+    baselines = {s["policy"]: s for s in compare_policies(rollouts, {})}
+    native, short = baselines.pop("full_native"), baselines.pop("full_short")
+    lengths = [r["reasoning_token_count"] for r in rollouts]
+    percentiles = (25, 50, 75, 90)
+    quantiles = {f"p{p}": float(v) for p, v in zip(percentiles, np.percentile(lengths, percentiles))}
     by_pos = defaultdict(list)
-    oracle = {}
+    first_token, first_rank = Counter(), Counter()
+    earliest_thinking = 0
+    flips = dict(always_correct=0, delayed_correct=0, correct_then_wrong=0, always_wrong=0, no_candidates=0)
+    oracle, short_oracle = {}, {}
     for row in rollouts:
         labels = checked_candidates(row)
         for rank, item in enumerate(labels, 1):
             by_pos[rank].append(item["correct"])
-        eligible = [x for x in labels if row["full_correct"] and x["correct"]
-                    and exit_cost(x) < row["generated_length"]]
-        oracle[row["question_id"]] = min(eligible, key=exit_cost, default=None)
-    stats = summarize_policy(rollouts, "conservative_oracle", oracle)
+        first = next((i for i, x in enumerate(labels) if x["correct"]), None)
+        if first is None:
+            earliest_thinking += row["reasoning_token_count"]
+            first_token["none"] += 1
+            first_rank["none"] += 1
+            flips["always_wrong" if labels else "no_candidates"] += 1
+        else:
+            earliest_thinking += labels[first]["token_index"]
+            first_token[str(labels[first]["token_index"])] += 1
+            first_rank[str(first + 1)] += 1
+            if any(not x["correct"] for x in labels[first + 1:]):
+                flips["correct_then_wrong"] += 1
+            else:
+                flips["delayed_correct" if first else "always_correct"] += 1
+        oracle[row["question_id"]] = _oracle_choice(row, labels, short=False)
+        short_oracle[row["question_id"]] = _oracle_choice(row, labels, short=True)
+    stats = summarize_policy(rollouts, "conservative_oracle", oracle, short_choices=short_oracle)
     n = len(rollouts)
     forced = [a for r in rollouts for a in r["forced_answers"]]
+    bases = ("full_native", "full_short")
     return {
-        "n": n, "mean_generated_tokens": sum(lengths) / n,
-        "mean_reasoning_tokens": sum(r["reasoning_token_count"] for r in rollouts) / n,
-        "median_reasoning_tokens": median(r["reasoning_token_count"] for r in rollouts),
-        "full_accuracy": sum(r["full_correct"] for r in rollouts) / n,
+        "n": n, "mean_generated_tokens": native["total_generated_tokens"] / n,
+        "mean_reasoning_tokens": sum(lengths) / n, "median_reasoning_tokens": quantiles["p50"],
+        "thinking_length_quantiles": quantiles, "full_accuracy": native["accuracy"],
+        "full_native": native, "full_short": short, "fixed_policies": baselines,
+        "full_short_applicable_rate": short["full_short_applicable_rate"],
+        "full_short_not_applicable_rate": short["full_short_not_applicable_rate"],
+        "full_short_status_counts": Counter(r["full_short_status"] for r in rollouts if r["full_short_applicable"]),
         "candidate_coverage": sum(bool(r["candidates"]) for r in rollouts) / n,
+        "candidate_count_distribution": Counter(str(len(r["candidates"])) for r in rollouts),
+        "first_correct_token_distribution": first_token, "first_correct_rank_distribution": first_rank,
+        "earliest_correct_thinking_saving": saving(earliest_thinking, sum(lengths)),
+        "correctness_flip_counts": flips,
         "truncation_rate": sum(r["truncated"] for r in rollouts) / n,
         "full_status_counts": Counter(r["full_status"] for r in rollouts),
         "forced_status_counts": Counter(x["status"] for x in forced),
         "position_accuracy": {str(i): {"n": len(y), "accuracy": sum(y) / len(y)} for i, y in by_pos.items()},
+        "thinking_oracle_saving": {b: stats["vs_" + b]["thinking_token_reduction"] for b in bases},
+        "total_oracle_saving": {b: stats["vs_" + b]["token_reduction"] for b in bases},
         "oracle_token_saving": stats["token_reduction"], "oracle": stats,
     }
 
@@ -124,8 +168,23 @@ def replay_policy(pairs, threshold=None):
 def compare_policies(rollouts, predictions, threshold=None, high_confidence_threshold=DEFAULT_HIGH_CONFIDENCE):
     if not rollouts:
         raise ValueError("Empty evaluation set")
-    choices = {"full_reasoning": {r["question_id"]: None for r in rollouts}}
-    for b in BUDGETS:
+    if any("full_short_applicable" not in r or "fixed_budgets" not in r for r in rollouts):
+        raise ValueError("Missing Full-Short or fixed_budgets. Recollect rollouts in a new directory.")
+    for row in rollouts:
+        applicable = row["close_token_count"] == 1
+        if row["full_short_applicable"] is not applicable:
+            raise ValueError(f"Inconsistent Full-Short applicability for {row['question_id']}")
+        if applicable:
+            status, length = row.get("full_short_status"), row.get("full_short_generated_length")
+            if (status not in ("correct", "incorrect", "parse_failed", "truncated")
+                    or row.get("full_short_correct") is not (status == "correct")
+                    or type(length) is not int or length < 1):
+                raise ValueError(f"Inconsistent Full-Short result for {row['question_id']}")
+    no_exits = dict.fromkeys(unique_rows(rollouts))
+    choices = {"full_native": no_exits, "full_short": no_exits}
+    # A pooled budget is identifiable only if every collection configured it.
+    budgets = set.intersection(*(set(r["fixed_budgets"]) for r in rollouts))
+    for b in sorted(budgets):
         choices[f"fixed_{b}"] = {r["question_id"]: fixed_budget_choice(r, b) for r in rollouts}
     for name, records in predictions.items():
         aligned = align_predictions(rollouts, records)
