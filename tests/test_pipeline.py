@@ -82,7 +82,9 @@ def test_cli_end_to_end_oof_and_html(pipeline, tmp_path, cfg):
     run(*args, "--out", tmp_path / "two.json")
     stats = read_json(tmp_path / "one.json")
     assert stats == read_json(tmp_path / "two.json")
-    assert len(stats) == 8 and all(s["n"] == 11 for s in stats)
+    assert len(stats) == 9 and all(s["n"] == 11 for s in stats)
+    assert stats[0]["policy"] == "full_native" and stats[0]["accuracy"] == 1
+    assert stats[1]["policy"] == "full_short" and stats[1]["accuracy"] == 10 / 11
     assert stats[-1]["threshold"] == "per_fold"
     run(*args, "--threshold", 0, "--out", tmp_path / "fixed.json")
     result = read_json(tmp_path / "fixed.json")[-1]
@@ -141,7 +143,7 @@ def test_incompatible_caches_rejected_before_loading(pipeline, cfg):
     before = out.read_bytes()
     for field, value in [("prompt", "New {question}"), ("forced_exit_suffix", "\n</think>\n"),
                          ("generation.temperature", .6), ("generation.model_id", "other"),
-                         ("candidates.min_gap_tokens", 120)]:
+                         ("candidates.min_gap_tokens", 120), ("fixed_budgets", [64, 128])]:
         changed = deepcopy(cfg)
         name, _, attr = field.rpartition(".")
         setattr(getattr(changed, name) if name else changed, attr, value)
@@ -197,6 +199,41 @@ def test_feature_command_does_not_override_config(cfg, tmp_path):
     args = cli.build_parser().parse_args(["extract-features", "--input", "a", "--out", "b",
                                           "--config", str(path)])
     assert cli._config_from_args(args) == cfg
+
+
+def test_generation_and_feature_batch_sizes(tmp_path, cfg, tok, scripted, monkeypatch):
+    cfg.generation.batch_size = 8
+    cfg.generation.forced_batch_size = 16
+    config, source, out, features = [tmp_path / f for f in ("config", "source", "rollouts", "features")]
+    cfg.save(config)
+    monkeypatch.setattr("early_exit.rollout.load_causal_lm", lambda g: (tok, scripted))
+    monkeypatch.setattr("early_exit.features.load_causal_lm", lambda g: (tok, scripted))
+    write_jsonl(source, [dict(question_id=str(i), question="x" * (i + 1), answer="72") for i in range(9)])
+    run("collect", "--config", config, "--input", source, "--out", out)
+    # Two natural checkpoints and one Full-Short continuation per question.
+    assert list(map(len, scripted.calls)) == [8, 16, 8, 1, 3]
+    sizes = []
+    scripted.base_model.register_forward_pre_hook(
+        lambda module, args, kwargs: sizes.append(len(kwargs["input_ids"])), with_kwargs=True)
+    run("extract-features", "--config", config, "--input", out, "--out", features)
+    assert sizes == [8, 1]
+    assert all(len(row["candidate_features"]) == 2 for row in read_jsonl(features))
+
+
+@pytest.mark.parametrize("dataset", ["gsm8k", "math500"])
+def test_prepare_data_flexible_sizes(dataset, monkeypatch, tmp_path):
+    data = [dict(question="?", problem="?", answer=str(i), solution="steps") for i in range(300)]
+    source, out = tmp_path / "fixture.jsonl", tmp_path / "sample.jsonl"
+    write_jsonl(source, data)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda *args, **kwargs: str(source))
+    monkeypatch.setattr("datasets.Dataset.from_parquet", lambda path: data)
+    args = ("prepare-data", "--dataset", dataset, "--out", out, "--size")
+    for n in (5, 20, 30, 50, 300):
+        run(*args, n)
+        assert len(list(read_jsonl(out))) == n
+    for n in (0, 301):
+        with pytest.raises(ValueError, match="sample size"):
+            run(*args, n)
 
 
 def test_nested_samples_and_dataset_boundaries():

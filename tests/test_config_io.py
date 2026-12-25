@@ -1,4 +1,8 @@
 from pathlib import Path
+
+import pytest
+
+from early_exit.cli import main
 from early_exit.config import ExperimentConfig
 from early_exit.io import read_jsonl, write_jsonl
 
@@ -11,7 +15,38 @@ def test_config_roundtrip(tmp_path: Path):
     assert loaded.to_dict() == cfg.to_dict()
 
 
+def test_old_config_requires_a_new_version(tmp_path):
+    config = tmp_path / "old.json"
+    config.write_text('{"version":"rollout-v2"}')
+    with pytest.raises(ValueError, match="init-config"):
+        ExperimentConfig.load(config)
+
+
 def test_jsonl_roundtrip(tmp_path: Path):
     path = tmp_path / "rows.jsonl"
     write_jsonl(path, [{"question_id": "a", "x": 1}, {"question_id": "b", "x": 2}])
     assert list(read_jsonl(path))[1]["x"] == 2
+
+
+def test_independent_pilot_presets_and_cache_key(tmp_path):
+    path = tmp_path / "gsm.json"
+    main(["init-config", "--preset", "gsm8k", "--batch-size", "8", "--forced-batch-size", "16",
+          "--out", str(path)])
+    gsm = ExperimentConfig.load(path)
+    c = gsm.candidates
+    assert (c.min_start_tokens, c.min_gap_tokens, c.max_candidates, c.earliest_tokens) == (32, 24, 6, [])
+    assert gsm.fixed_budgets == [64, 128, 256, 512]
+    assert (gsm.generation.batch_size, gsm.generation.forced_batch_size) == (8, 16)
+    key = gsm.rollout_key()
+    gsm.fixed_budgets = []
+    assert key != gsm.rollout_key()
+    main(["init-config", "--preset", "math500", "--out", str(path)])
+    math = ExperimentConfig.load(path)
+    assert math == ExperimentConfig() and math.fixed_budgets == [256, 512, 1024]
+    assert math.candidates.earliest_tokens == [96, 224, 416, 704, 1088]
+
+
+@pytest.mark.parametrize("values", [[0], [-2], [1.5], [True], [64, 64]])
+def test_invalid_budgets(values):
+    with pytest.raises(ValueError, match="fixed_budgets"):
+        ExperimentConfig(fixed_budgets=values)

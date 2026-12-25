@@ -1,4 +1,4 @@
-"""One unpadded forward per trajectory, with keyed float16 tensors on disk."""
+"""Batched causal forwards, with per-question float16 tensors on disk."""
 from collections import defaultdict
 import math
 import os
@@ -8,7 +8,7 @@ import torch
 
 from .config import DEPTHS
 from .io import append_jsonl, config_hash, pending_rows, read_json, read_jsonl, unique_rows, write_json, write_jsonl
-from .modeling import extract_forward_features, load_causal_lm
+from .modeling import extract_batch_features, load_causal_lm
 
 
 def _indexed(items):
@@ -27,31 +27,29 @@ def checked_candidates(row):
     return sorted(labels.values(), key=lambda x: x["token_index"])
 
 
-def extract_row_features(row, model, path, key):
+def _feature_input(row):
     prompt, generated = row["prompt_token_ids"], row["generated_token_ids"]
     if not prompt or len(prompt) != row["prompt_token_count"] or len(generated) != row["generated_length"]:
         raise ValueError("Invalid original token IDs")
     labels = checked_candidates(row)
-    result = dict(row, cache_key=key, candidate_features=[])
-    if not labels:
-        return result
     positions = [len(prompt) + item["token_index"] - 1 for item in labels]
-    vectors, entropy = extract_forward_features(model, prompt + generated, positions)
+    return prompt + generated, positions, [item["candidate_id"] for item in labels]
+
+
+def _save_features(result, path, positions, ids, vectors, entropy):
     if not torch.isfinite(vectors).all() or not all(map(math.isfinite, entropy)):
         raise ValueError("Nonfinite extracted features")
-    ids = [item["candidate_id"] for item in labels]
     result["candidate_features"] = [
         dict(candidate_id=cid, absolute_position=pos, entropy=h)
         for cid, pos, h in zip(ids, positions, entropy, strict=True)
     ]
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = dict(question_id=row["question_id"], cache_key=key, candidate_ids=ids,
+    payload = dict(question_id=result["question_id"], cache_key=result["cache_key"], candidate_ids=ids,
                    positions=positions, depths=list(DEPTHS), hidden_states=vectors)
     tmp = path.with_suffix(".tmp")
     torch.save(payload, tmp)
     tmp.replace(path)
     result["hidden_state_cache_file"] = str(path.relative_to(path.parent.parent))
-    return result
 
 
 def extract_features_jsonl(input_path, out_path, cfg, limit=None, resume=True):
@@ -70,12 +68,19 @@ def extract_features_jsonl(input_path, out_path, cfg, limit=None, resume=True):
         return 0
     _, model = load_causal_lm(cfg.generation)
     folder = out.parent / (out.stem + "_hidden_states")
-    for row in pending:
-        if row["model_dtype"] != str(model.dtype):
-            raise ValueError("Feature model dtype differs from generation")
-        key = keys[row["question_id"]]
-        result = extract_row_features(row, model, folder / f"{key}.pt", key)
-        append_jsonl(out, result)
+    if any(row["model_dtype"] != str(model.dtype) for row in pending):
+        raise ValueError("Feature model dtype differs from generation")
+    size = cfg.generation.batch_size
+    for start in range(0, len(pending), size):
+        batch = pending[start:start + size]
+        inputs = [_feature_input(row) for row in batch]
+        outputs = iter(extract_batch_features(model, [(seq, pos) for seq, pos, _ in inputs if pos]))
+        for row, (_, positions, ids) in zip(batch, inputs, strict=True):
+            key = keys[row["question_id"]]
+            result = dict(row, cache_key=key, candidate_features=[])
+            if positions:
+                _save_features(result, folder / f"{key}.pt", positions, ids, *next(outputs))
+            append_jsonl(out, result)
     return len(pending)
 
 

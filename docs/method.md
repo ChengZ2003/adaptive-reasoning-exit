@@ -27,13 +27,20 @@ GSM8K 额外识别单一数值后分隔的英文计数名词，如 `12\text{ stu
 
 按生成顺序对推理区原始 token IDs 做流式解码。`DecodeStream` 缓冲不完整的多字节字符，线索匹配只读取有界左侧上下文和当前 token。默认线索包括 wait、hmm、alternatively、let's check、let us check、double check、double-check 及空行。命中时保留整个 token，并用已选前缀解码校验展示边界。不会为判断右词界而查看下一个 token，因此一个尚未生成完的长词也可能在前缀上触发。
 
-默认首个候选最早在第 96 个 token，间隔至少 96，最多 5 个。按候选序号预设最早位置 96、224、416、704、1088，后面的槽位只在相应长度以后开放。序列最终长度和答案区不参与选点。
+GSM8K Pilot 首个候选最早在第 32 个 token，间隔至少 24，最多 6 个，`earliest_tokens=[]`。MATH-500 Pilot 沿用原配置，最早 96，间隔至少 96，最多 5 个，按序号限定最早位置 96、224、416、704、1088。序列最终长度和答案区不参与选点。
 
-Fixed-256、Fixed-512 和 Fixed-1024 各自恰好在达到绝对推理预算时强制回答。若可观察推理长度小于预算则使用自然完整结果。`fixed_answers` 与 `forced_answers` 分开，同位置只生成一次。探针、自然覆盖率和 Oracle 都只考虑自然候选。
+精确预算取自配置的 `fixed_budgets`，随每题记录。GSM8K 预设为 64、128、256、512，MATH-500 为 256、512、1024。达到预算时恰好在该位置强制回答，未达到则按对应基线保留完整回答。空列表关闭固定预算。自然候选、预算和 Full-Short 在同题同一位置只续写一次，结果按用途分别记录。探针、自然覆盖率和 Oracle 都只考虑自然候选。
+
+## 两个完整思考基线
+
+- **Full-Native** 用原始完整生成和原判分结果。
+- **Full-Short** 在自然闭合的题上取 $T=\text{reasoning\_token\_count}$，用 $X_T$ 生成。前缀恰好停在原始 `</think>` 之前，不保留原关闭标记或答案。沿用相同的 `forced_exit_suffix`、greedy、续写上限和判分器。独立保存 `full_short_answer`、`full_short_correct`、`full_short_status`、原始续写文本、IDs、终止原因和含 EOS 的续写长度 `full_short_generated_length`。基线续写本身不计早退。
+
+当 `close_token_count == 1` 时，即使 $T=0$ 或原最终回答被截断也适用。思考未闭合时标记 `full_short_applicable=false`，短回答、标签、状态与长度为空。为保持两组分母相同，Short 对照在此类题上回退到 Native，并单列不适用题数和比例。已生成的短回答即使解析失败或截断也按自身状态计分。旧版 rollout 无法推断这些标签，需新目录重采。
 
 ## 同一前缀的特征
 
-离线重用 $P\Vert G$，每道有候选的题单独进行一次无 padding 的因果主干 forward，不输入强制后缀。位置按 0 起算
+离线重用 $P\Vert G$，每批有候选的题共用一次因果主干 forward，不输入强制后缀。特征提取只在右侧补齐，并传入 attention mask，补齐位不参与选点。位置按原序列从 0 起算
 
 $$
  j = |P|+t-1,\qquad
@@ -53,20 +60,30 @@ $$
 - 校准在 0 和所有不同验证概率上逐题回放，先排除有害退出率超过上限（默认 5%）的阈值，再最大化退出覆盖率。覆盖率相同时选有害退出率更低的阈值，两项均相同时选更高的阈值。无可行退出或验证集无完整答对题时使用刚大于 1 的可表示浮点数，禁止退出。该约束是内部验证经验值，不提供外折风险保证。
 - `*_oof.jsonl` 按题号和候选号关联，检查缓存键、位置、概率、折号及同折阈值一致性。重复、缺失或多余预测均报错。按真实 `token_index` 递增，首次 $\hat p_t\ge \tau_{\mathrm{fold}}$ 即退出。未触发或无候选则保留完整回答。另可显式指定固定阈值。开发集回放使用折外预测。候选级 ROC AUC 由 sklearn 计算，并列同分按秩处理。单类别输出 `auc=null` 和 `auc_defined=false`。
 
-## 成本、Oracle 和错误案例
+## 成本与双基线回放
 
-记第 $i$ 题完整生成成本为 $F_i$，实际退出时强制续写长度为 $A_{it}$。主指标按生成 token 汇总
+对每个基线 $b$，记第 $i$ 题完整生成成本为 $F_i^b$，在 $t$ 位置强制续写长度为 $A_{it}$。Native 的成本为原 `generated_length`，Short 适用时为 $T_i+A_{iT_i}$。固定预算与探针在两组回放中使用相同的退出决定。未触发的题使用相应基线的成本和正确性。令 $D_i$ 为策略实际思考长度，按全部题的总量计算
 
 $$
- C_i=\begin{cases}t+A_{it}&\text{退出}\\ F_i&\text{保留完整回答}\end{cases},\qquad
- R=1-\frac{\sum_i C_i}{\sum_i F_i}.
+ (D_i,C_i^b)=\begin{cases}(t,t+A_{it})&\text{退出}\\ (T_i,F_i^b)&\text{未退出}\end{cases},\qquad
+ R_{\rm think}=1-\frac{\sum_i D_i}{\sum_i T_i},\qquad
+ R_{\rm total}^b=1-\frac{\sum_i C_i^b}{\sum_i F_i^b}.
 $$
 
-辅助成本 `processed_tokens` 在每次退出时再加注入后缀 $|S|$，另报对应节省率。两者均不包含各策略共有的原始 prompt，不估算缓存重放时间、探针开销或 GPU 加速比。负节省如实保留。
+策略表顶层保留与 Native 比较的指标。`vs_full_native` 与 `vs_full_short` 各自给出回放总量、`accuracy`、`accuracy_delta`（策略准确率减基线准确率）、`thinking_token_reduction` 和 `token_reduction`。两个基线互相比时各自保留自身的回答。负节省如实保留，零分母返回 `null`。
 
-保守 Oracle 仅在完整回答正确、自然候选强制回答正确且成本更低时，选择生成成本最低的候选。其余题保留 $F_i$。所有题都进入总成本分母。人工回归用例中两道题各生成 1000 token，只有一题能在 100 处用 20 个续写 token 正确退出，故 $1-(120+1000)/2000=44\%$。该值只用于测试公式。
+- `thinking_tokens` 与 `final_answer_tokens` 相加等于 `total_generated_tokens`。这里的回答成本包含所有思考以外的生成 token，包括 Native 生成的关闭标记和实际生成的 EOS。原始轨迹的 `final_answer_token_count` 仍只记答案正文。
+- `injected_suffix_tokens` 单列注入的输入。强制退出或使用短回答时各计一次 $|S|$。`processed_tokens` 为总生成加注入，`processed_token_reduction` 的基线也计入相应后缀。均不含公共 prompt、离线采集开销或探针开销，不能直接换算成 GPU 加速比。
 
-记 $E_i$ 为触发退出，$B_i$ 为完整正确，$Y_i$ 为实际策略正确。Accuracy 和退出率均按全部题计算。校准与评估共享以下定义
+## Pilot 与保守 Oracle
+
+对每个基线分别筛选。仅当该基线答对、自然候选强制回答也答对且生成成本严格更低时，选择总生成成本最低的候选，平局取最早位置。其余题沿用该基线。两项 `thinking_oracle_saving` 和 `total_oracle_saving` 分别将同一组 Oracle 决策代入上式的思考和总量节省率。两种基线的正确性和成本可能不同，允许选中不同候选。`oracle_token_saving` 保留 Native 总量口径。人工回归例中，两题各生成 1000 token，只有一题能在 100 处用 20 个续写 token 正确退出，节省率为 $1-(120+1000)/2000=44\%$。
+
+总体与 `by_dataset` 分组独立计算。混合组只评估各题共同配置的固定预算。思考长度分位数用线性插值，候选数分布含零候选题。按时间排列自然候选，首次正确位置分别按绝对 token 与从 1 起算的候选序号计数，未出现记为 `none`，各序号准确率只统计有该序号的题。翻转只看自然候选的强制回答，解析失败和截断按错处理。全对和全错分别计数，混合序列中只要有对后变错就归入“先对后错”，包括随后再次答对的情形。其余混合序列归入“延迟变对”。无候选单列。
+
+## 有害退出与错误案例
+
+记 $E_i$ 为触发退出，$B_i$ 为 Full-Native 正确，$Y_i$ 为实际策略正确。Accuracy 和退出率均按全部题计算。校准、回放顶层的有害退出统计和 HTML 仍共享以下定义
 
 $$
  \mathrm{Harmful}=\frac{\sum_i E_i B_i(1-Y_i)}{\sum_i B_i},\qquad

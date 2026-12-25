@@ -5,16 +5,19 @@ from early_exit.analysis import (align_predictions, choose_threshold, compare_po
 from early_exit.metrics import summarize_policy
 
 
-def question(qid="a", full=True, points=((100, True, 20),), length=1000):
+def question(qid="a", full=True, points=((100, True, 20),), length=1000, budgets=(256, 512, 1024)):
     labels = [dict(candidate_id=i, token_index=t, correct=correct, generated_length=cost,
                    suffix_token_count=12, status="correct" if correct else "incorrect")
               for i, (t, correct, cost) in enumerate(points)]
-    return dict(question_id=qid, full_correct=full, full_status="correct" if full else "incorrect",
+    return dict(question_id=qid, dataset="gsm8k", full_correct=full, full_status="correct" if full else "incorrect",
                 generated_length=length, reasoning_token_count=length - 5, truncated=False,
+                full_short_applicable=True, full_short_generated_length=4, full_short_correct=full,
+                full_short_status="correct" if full else "incorrect", suffix_token_count=12,
+                fixed_budgets=list(budgets), close_token_count=1,
                 forced_answers=labels, cache_key=qid,
                 candidates=[dict(candidate_id=a["candidate_id"], token_index=a["token_index"]) for a in labels],
                 fixed_answers=[dict(token_index=b, budget=b, generated_length=10, correct=True,
-                                    suffix_token_count=12) for b in (256, 512, 1024) if b <= length - 5])
+                                    suffix_token_count=12) for b in budgets if b <= length - 5])
 
 
 def records(row, scores, fold=0, threshold=0.5):
@@ -36,6 +39,93 @@ def test_oracle_min_cost_and_full_incorrect_fallback():
     rows = [question(points=((100, True, 60), (120, True, 10))), question("b", False),
             question("c", points=((980, True, 40),)), question("d", points=((100, False, 20),))]
     assert pilot_summary(rows)["oracle"]["generated_tokens"] == 3130
+
+
+def test_replay_charges_and_grades_non_exits_against_each_baseline():
+    a = question(points=((50, False, 6),), length=200, budgets=(50,))
+    b = question("b", points=(), length=100, budgets=(50,))
+    a.update(reasoning_token_count=150, full_short_correct=False, full_short_status="incorrect")
+    b.update(reasoning_token_count=40, full_short_correct=False, full_short_status="parse_failed",
+             fixed_answers=[])
+    a["fixed_answers"][0].update(a["forced_answers"][0])
+    native, short, fixed, probe = compare_policies([a, b], {"linear": records(a, [.9])})
+    assert (native["thinking_tokens"], native["final_answer_tokens"], native["total_generated_tokens"]) == (190, 110, 300)
+    assert short["total_generated_tokens"] == 198 and short["injected_suffix_tokens"] == 24
+    assert short["accuracy_delta"] == -1 and short["exit_count"] == 0
+    assert native["vs_full_short"]["accuracy_delta"] == 1
+    for policy in (fixed, probe):
+        x, y = policy["vs_full_native"], policy["vs_full_short"]
+        assert x["thinking_tokens"] == y["thinking_tokens"] == 90
+        assert (x["final_answer_tokens"], x["total_generated_tokens"], x["injected_suffix_tokens"]) == (66, 156, 12)
+        assert (y["final_answer_tokens"], y["total_generated_tokens"], y["injected_suffix_tokens"]) == (10, 100, 24)
+        assert x["accuracy"] == .5 and x["accuracy_delta"] == -.5
+        assert y["accuracy"] == 0 and y["accuracy_delta"] == 0
+        assert x["token_reduction"] == pytest.approx(1 - 156 / 300)
+        assert y["token_reduction"] == pytest.approx(1 - 100 / 198)
+        assert y["processed_token_reduction"] == pytest.approx(1 - 124 / 222)
+
+
+def test_oracle_uses_each_baselines_correctness_and_cost():
+    a = question(points=((20, True, 10),), length=200)
+    b = question("b", full=False, points=((30, True, 4),), length=200)
+    c = question("c", points=((90, True, 20),), length=200)
+    a.update(reasoning_token_count=100, full_short_correct=False, full_short_status="incorrect")
+    b.update(reasoning_token_count=100, full_short_correct=True, full_short_status="correct")
+    c.update(reasoning_token_count=100)
+    stats = pilot_summary([a, b, c])
+    assert stats["thinking_oracle_saving"] == pytest.approx({"full_native": 90 / 300, "full_short": 70 / 300})
+    assert stats["total_oracle_saving"] == pytest.approx({"full_native": 260 / 600, "full_short": 70 / 312})
+    assert stats["oracle"]["exit_count"] == 2 and stats["oracle"]["vs_full_short"]["exit_count"] == 1
+    assert stats["oracle"]["vs_full_short"]["accuracy_delta"] == 0
+
+
+def test_unclosed_thinking_uses_native_fallback_and_stays_in_denominator():
+    row = question("open", full=False, points=(), length=100)
+    row.update(close_token_count=0, reasoning_token_count=100, truncated=True, full_status="truncated",
+               full_short_applicable=False, full_short_correct=None, full_short_generated_length=None,
+               full_short_status=None)
+    stats = pilot_summary([row, question("closed", points=())])
+    assert stats["full_short_applicable_rate"] == stats["full_short_not_applicable_rate"] == .5
+    assert stats["full_short_status_counts"] == {"correct": 1}
+    short = stats["full_short"]
+    assert short["n"] == 2 and short["full_short_not_applicable_count"] == 1
+    assert short["accuracy"] == .5 and short["total_generated_tokens"] == 1099
+    assert short["injected_suffix_tokens"] == 12
+    assert pilot_summary([row])["full_short_not_applicable_rate"] == 1
+
+
+def test_pilot_distributions_use_time_order_and_per_dataset_budgets():
+    rows = [question("a", points=((10, True, 4),), length=105, budgets=(64, 128)),
+            question("b", points=((30, True, 4), (20, False, 4)), length=205, budgets=(64, 128)),
+            question("c", points=((10, True, 4), (20, False, 4), (30, True, 4)), length=305, budgets=(128,)),
+            question("d", points=((20, False, 4),), length=405, budgets=(128,)),
+            question("e", points=(), length=505, budgets=(128,))]
+    for row in rows[2:]:
+        row["dataset"] = "math500"
+    stats = pilot_summary(rows)
+    assert stats["thinking_length_quantiles"] == {"p25": 200, "p50": 300, "p75": 400, "p90": 460}
+    assert stats["candidate_count_distribution"] == {"0": 1, "1": 2, "2": 1, "3": 1}
+    assert stats["first_correct_token_distribution"] == {"10": 2, "30": 1, "none": 2}
+    assert stats["first_correct_rank_distribution"] == {"1": 2, "2": 1, "none": 2}
+    assert stats["correctness_flip_counts"] == dict(always_correct=1, delayed_correct=1, correct_then_wrong=1,
+                                                   always_wrong=1, no_candidates=1)
+    gsm, math = (stats["by_dataset"][name] for name in ("gsm8k", "math500"))
+    assert gsm["n"] == 2 and math["n"] == 3
+    assert set(gsm["fixed_policies"]) == {"fixed_64", "fixed_128"}
+    assert set(math["fixed_policies"]) == set(stats["fixed_policies"]) == {"fixed_128"}
+
+
+def test_missing_full_short_cannot_silently_reuse_native():
+    row = question()
+    del row["full_short_applicable"]
+    with pytest.raises(ValueError, match="Recollect"):
+        pilot_summary([row])
+    row["full_short_applicable"] = False
+    with pytest.raises(ValueError, match="Inconsistent Full-Short"):
+        pilot_summary([row])
+    row.update(full_short_applicable=True, full_short_generated_length=None)
+    with pytest.raises(ValueError, match="Inconsistent Full-Short"):
+        pilot_summary([row])
 
 
 def test_negative_saving_and_forced_answer_cost():
@@ -98,7 +188,7 @@ def test_compare_policies_uses_exact_budgets_and_named_probes():
     preds = records(row, [.9])
     out = compare_policies([row], {"linear": preds, "mlp": [dict(preds[0], feature="mlp")]})
     costs = {r["policy"]: r["generated_tokens"] for r in out}
-    assert costs == {"full_reasoning": 1000, "fixed_256": 266, "fixed_512": 522,
+    assert costs == {"full_native": 1000, "full_short": 999, "fixed_256": 266, "fixed_512": 522,
                      "fixed_1024": 1000, "linear": 120, "mlp": 120}
     row["fixed_answers"].clear()
     with pytest.raises(ValueError):
@@ -163,7 +253,7 @@ def test_harmful_breakdown_uses_first_exit_only_and_keeps_policy_metrics():
 def test_fixed_exit_has_a_status_but_no_probe_confidence():
     row = question()
     row["fixed_answers"][0].update(correct=False, status="incorrect")
-    fixed = compare_policies([row], {})[1]
+    fixed = next(s for s in compare_policies([row], {}) if s["policy"] == "fixed_256")
     assert fixed["harmful_exit_count"] == fixed["valid_wrong_answer_count"] == 1
     assert fixed["high_confidence_wrong_exit_count"] is None
 

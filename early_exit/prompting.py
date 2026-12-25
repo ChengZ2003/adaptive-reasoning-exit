@@ -16,6 +16,7 @@ def build_prompt(question, tokenizer, cfg: ExperimentConfig):
 
 
 def forced_input(prompt_ids, generated_ids, token_index, suffix_ids):
-    if not 0 < token_index <= len(generated_ids):
+    # Full-Short also applies when the very first generated token is </think>.
+    if not 0 <= token_index <= len(generated_ids):
         raise ValueError("Checkpoint outside generated tokens")
     return prompt_ids + generated_ids[:token_index] + suffix_ids

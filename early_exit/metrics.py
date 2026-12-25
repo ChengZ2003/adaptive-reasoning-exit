@@ -51,23 +51,69 @@ def failure_counts(harmful, high_confidence_threshold):
     }
 
 
-def summarize_policy(rows, policy, choices, high_confidence_threshold=None):
+def full_result(row, short):
+    """Return correctness, total generated cost and suffix cost for a non-exit."""
+    if short and row["full_short_applicable"]:
+        return (row["full_short_correct"],
+                row["reasoning_token_count"] + row["full_short_generated_length"],
+                row["suffix_token_count"])
+    return row["full_correct"], row["generated_length"], 0
+
+
+def _totals(rows, short, choices=None):
+    thinking = generated = suffixes = correct = exits = 0
+    for row in rows:
+        item = choices[row["question_id"]] if choices is not None else None
+        if item is None:
+            label, cost, suffix = full_result(row, short)
+            thinking += row["reasoning_token_count"]
+        else:
+            label, cost, suffix = item["correct"], exit_cost(item), item["suffix_token_count"]
+            thinking += item["token_index"]
+            exits += 1
+        generated += cost
+        suffixes += suffix
+        correct += label
+    return {
+        "thinking_tokens": thinking, "final_answer_tokens": generated - thinking,
+        "total_generated_tokens": generated, "injected_suffix_tokens": suffixes,
+        "processed_tokens": generated + suffixes, "accuracy": correct / len(rows),
+        "exit_count": exits, "exit_rate": exits / len(rows),
+    }
+
+
+def _compare(actual, baseline):
+    return {
+        **actual,
+        "accuracy_delta": actual["accuracy"] - baseline["accuracy"],
+        "thinking_token_reduction": saving(actual["thinking_tokens"], baseline["thinking_tokens"]),
+        "token_reduction": saving(actual["total_generated_tokens"], baseline["total_generated_tokens"]),
+        "processed_token_reduction": saving(actual["processed_tokens"], baseline["processed_tokens"]),
+    }
+
+
+def summarize_policy(rows, policy, choices, high_confidence_threshold=None, *, short_choices=None):
+    """Keep the original Native replay at the top level, including harm diagnostics."""
+    native = _totals(rows, short=False)
+    short = _totals(rows, short=True)
+    if policy in ("full_native", "full_short"):
+        # A baseline always uses its own answer, including in a cross-comparison.
+        on_native = on_short = native if policy == "full_native" else short
+    else:
+        on_native = _totals(rows, short=False, choices=choices)
+        on_short = _totals(rows, short=True, choices=choices if short_choices is None else short_choices)
+    vs_native = _compare(on_native, native)
     full = {row["question_id"]: row["full_correct"] for row in rows}
     exits = {qid: item["correct"] for qid, item in choices.items() if item is not None}
     harmful = [choices[qid] for qid, correct in exits.items() if full[qid] and not correct]
     n = len(rows)
-    total = sum(row["generated_length"] for row in rows)
-    used = suffixes = 0
-    for row in rows:
-        item = choices[row["question_id"]]
-        used += exit_cost(item) if item else row["generated_length"]
-        suffixes += item["suffix_token_count"] if item else 0
+    applicable = sum(row["full_short_applicable"] for row in rows)
     return {
-        "policy": policy, "n": n, "exit_count": len(exits), "exit_rate": len(exits) / n,
-        "accuracy": sum(exits.get(qid, result) for qid, result in full.items()) / n,
-        "full_tokens": total, "generated_tokens": used, "injected_suffix_tokens": suffixes,
-        "processed_tokens": used + suffixes, "token_reduction": saving(used, total),
-        "processed_token_reduction": saving(used + suffixes, total),
+        "policy": policy, "n": n, **vs_native,
+        "vs_full_native": vs_native, "vs_full_short": _compare(on_short, short),
+        "full_tokens": native["total_generated_tokens"], "generated_tokens": on_native["total_generated_tokens"],
+        "full_short_applicable_count": applicable, "full_short_applicable_rate": applicable / n,
+        "full_short_not_applicable_count": n - applicable, "full_short_not_applicable_rate": (n - applicable) / n,
         **outcome_rates(full, exits),
         **failure_counts(harmful, high_confidence_threshold),
     }
