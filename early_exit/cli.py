@@ -62,6 +62,11 @@ def build_parser():
             p.add_argument("--threshold", type=float, help="Override calibrated fold thresholds")
             p.add_argument("--high-confidence-threshold", type=float, default=DEFAULT_HIGH_CONFIDENCE,
                            help="Classify wrong exits after replay (default 0.90)")
+    p = sub.add_parser("replay-forced")
+    p.add_argument("--rollouts", required=True, nargs="+")
+    p.add_argument("--tokenizer", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--summary", required=True)
     return parser
 
 
@@ -105,6 +110,10 @@ def main(argv=None):
     elif args.command == "failure-html":
         cases = failure_cases(_rows(args.rollouts), _rows(args.predictions), args.threshold)
         write_failure_html(cases, args.out, args.high_confidence_threshold)
+    elif args.command == "replay-forced":
+        from .replay import replay_rollouts
+
+        replay_rollouts(args.rollouts, args.tokenizer, args.out, args.summary)
     return 0
 
 

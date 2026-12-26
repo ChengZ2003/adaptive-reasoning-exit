@@ -33,7 +33,9 @@ python -m early_exit prepare-data --dataset math500 --size 20 --seed 42 --out ou
 | Pilot 预设 | 首次 / 间隔 / 上限 | 各候选最早位置 | `fixed_budgets` |
 | --- | --- | --- | --- |
 | `gsm8k` | 32 / 24 / 6 | 无额外限制 | 64、128、256、512 |
-| `math500`（省略预设时的默认值） | 96 / 96 / 5 | 96、224、416、704、1088 | 256、512、1024 |
+| `math500` | 96 / 96 / 8 | 96、224、416、704、1088、1664、2560、3456 | 256、512、1024 |
+
+MATH-500 预设的完整生成上限为 4096 token。GSM8K 预设保持 2048 token 和表中的候选设置。
 
 默认完整生成 2048 token、强制续写 64 token，两者均为 greedy。完整生成和特征提取共用 `generation.batch_size`（默认 2）。`generation.forced_batch_size`（默认 4）控制采集时的自然候选、固定预算和 Full-Short 续写。采样实验请用新目录和单独配置，设 `temperature=0.6`、`top_p=0.95`。此时完整生成逐题设种子并逐题采样，强制续写仍批量 greedy。
 
@@ -54,6 +56,8 @@ python -m early_exit pilot-summary --rollouts outputs/gsm/rollouts.jsonl --out o
 ```
 
 检查 `outputs/smoke.json` 的覆盖率、截断率和解析状态。抽查 `features.jsonl` 中的 `reasoning`、`final_segment`、`forced_exit_suffix`、`forced_answers` 和 `candidate_features`。确认推理边界、强制续写是否闭合答案框，以及 `absolute_position = prompt_token_count + token_index - 1`。即使没有自然候选，只要出现自然关闭标记，仍应有独立的 `full_short_status` 和 `full_short_generated_length`。零候选题不产生特征张量。
+
+Forced Exit、Fixed Budget 和 Full-Short 都从注入的 `\\boxed{` 开始检查首个完整答案框。检查器按解码后的 token 前缀配对花括号，支持嵌套花括号和转义花括号。答案框闭合后对每个序列停止生成，`generated_length` 只计算闭合位置以前的真实生成 token。`raw_generated_*`、`raw_termination_reason` 和 `effective_termination_reason` 保留原始停止信息，便于审计。64 token 内仍未闭合的序列才记为 `truncated`。Native 生成不使用这一停止条件。
 
 ## 3. Pilot
 
@@ -105,6 +109,17 @@ python -m early_exit failure-html --rollouts outputs/gsm/features.jsonl \
 
 - 在中断的阶段重复同一条命令。`--limit` 只限制本轮新增题数。完整缓存命中时不会加载模型。上面的 GSM8K 缓存只按 5 → 30 → 300 扩充，扩充后需要重做小规模阶段时请使用单独目录。
 - 跨 GPU 续跑时，即使 `rollout_key` 相同，T4 和 L4/A100 上的实际精度仍可能不同。`collect` 追加前核对全部已有记录的 `model_dtype` 和实际加载的模型精度。`extract-features` 检查全部输入，包括已有特征和本轮 `--limit` 以外的题。精度冲突会在写入前中止。请用原配置和相同实际精度续跑，或在新目录重新采集。
-- `rollout-v3` 按整题缓存。模型版本、生成配置、提示、注入后缀、候选策略和 `fixed_budgets` 进入 `rollout_key`，再结合逐题输入校验。旧 Smoke 缓存缺少 Full-Short，请保留原件，在新目录重新采集。更改候选或预算也需重新采集。配置不符或当前输入缺少已缓存的题会报错。`--no-resume` 会重新初始化指定输出。使用 CLI 覆盖采集参数时，可把 `rollouts.jsonl.config.json` 直接作为提取配置。
+- `rollout-v4` 按整题缓存。模型版本、生成配置、提示、注入后缀、候选策略和 `fixed_budgets` 进入 `rollout_key`，再结合逐题输入校验。v4 的 Forced Exit、Fixed Budget 和 Full-Short 使用答案框停止协议，旧 Smoke 或 Pilot 缓存不能直接续跑。请保留原件，在新目录重新采集，或使用下面的离线回放生成派生文件。更改候选或预算也需重新采集。配置不符或当前输入缺少已缓存的题会报错。`--no-resume` 会重新初始化指定输出。使用 CLI 覆盖采集参数时，可把 `rollouts.jsonl.config.json` 直接作为提取配置。
+- 已有 v3 Pilot 缓存可以在 CPU 上离线回放答案框协议，不会加载模型，也不会改写输入文件。输出路径必须和输入 JSONL 不同。
+
+```bash
+python -m early_exit replay-forced \
+  --rollouts outputs/pilot50-v3/gsm8k/rollouts.jsonl outputs/pilot50-v3/math500/rollouts.jsonl \
+  --tokenizer /path/to/DeepSeek-R1-Distill-Qwen-1.5B \
+  --out /tmp/pilot50-v4-replay/rollouts.jsonl \
+  --summary /tmp/pilot50-v4-replay/pilot.json
+```
+
+Pilot50 的离线回放应在 MATH-500 的 86 个自然候选中得到 31 个正确强制回答，`earliest_correct_thinking_saving` 约为 40.19%。这只是旧缓存的协议复核，不是新的模型实验。
 - 修改探针或评估阈值可以从训练或回放阶段开始。避免多个进程同时写同一 JSONL。保存实验目录时连同配置、源信息、二进制张量与清单一起保留。
 - 前版已在 T4 上完成 5 题 Smoke。新版的 Full-Short、候选覆盖率与 GPU 性能仍需验证。OOF 是开发集诊断，GSM8K test 留待后续独立评估。

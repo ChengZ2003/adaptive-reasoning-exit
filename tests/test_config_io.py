@@ -15,9 +15,10 @@ def test_config_roundtrip(tmp_path: Path):
     assert loaded.to_dict() == cfg.to_dict()
 
 
-def test_old_config_requires_a_new_version(tmp_path):
+@pytest.mark.parametrize("version", ["rollout-v2", "rollout-v3"])
+def test_old_config_requires_a_new_version(tmp_path, version):
     config = tmp_path / "old.json"
-    config.write_text('{"version":"rollout-v2"}')
+    config.write_text('{"version":"' + version + '"}')
     with pytest.raises(ValueError, match="init-config"):
         ExperimentConfig.load(config)
 
@@ -42,8 +43,10 @@ def test_independent_pilot_presets_and_cache_key(tmp_path):
     assert key != gsm.rollout_key()
     main(["init-config", "--preset", "math500", "--out", str(path)])
     math = ExperimentConfig.load(path)
-    assert math == ExperimentConfig() and math.fixed_budgets == [256, 512, 1024]
-    assert math.candidates.earliest_tokens == [96, 224, 416, 704, 1088]
+    assert math.generation.max_new_tokens == 4096
+    assert math.candidates.max_candidates == 8
+    assert math.candidates.earliest_tokens == [96, 224, 416, 704, 1088, 1664, 2560, 3456]
+    assert math.fixed_budgets == [256, 512, 1024]
 
 
 @pytest.mark.parametrize("values", [[0], [-2], [1.5], [True], [64, 64]])
