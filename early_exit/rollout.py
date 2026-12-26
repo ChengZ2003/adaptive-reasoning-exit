@@ -76,19 +76,31 @@ class _AnswerBoxStoppingCriteria(StoppingCriteria):
     def __init__(self, tok, prompt_length):
         self.tok = tok
         self.prompt_length = prompt_length
+        self.stop_lengths = {}
 
     def __call__(self, input_ids, scores, **kwargs):
-        return torch.tensor(
-            [first_complete_box_token_count(self.tok, row[self.prompt_length:].tolist()) is not None
-             for row in input_ids],
-            dtype=torch.bool,
-            device=input_ids.device,
-        )
+        stopped = []
+        for index, row in enumerate(input_ids):
+            count = first_complete_box_token_count(self.tok, row[self.prompt_length:].tolist())
+            stopped.append(count is not None)
+            if count is not None:
+                self.stop_lengths.setdefault(index, count)
+        return torch.tensor(stopped, dtype=torch.bool, device=input_ids.device)
 
 
-def _raw_generation_row(row, tok, eos, limit, forced):
-    """Recover the raw stop reason from a padded HF batch output."""
+def _raw_generation_row(row, tok, eos, limit, forced, answer_box_stop_length=None):
+    """Recover a raw stop reason from an online HF batch output.
+
+    ``answer_box_stop_length`` comes from the stopping criterion. It is needed
+    when PAD equals EOS, because a finished row can contain EOS-valued padding
+    immediately after its answer box. Historical replay does not call this
+    helper and instead trusts the cached raw termination fields.
+    """
     ids = list(map(int, row))
+    if forced and answer_box_stop_length is not None:
+        if not 0 < answer_box_stop_length <= len(ids):
+            raise ValueError("Invalid online answer-box stop length")
+        return ids[:answer_box_stop_length], "answer_box"
     stops = {eos} if isinstance(eos, int) else set(eos)
     eos_at = next((i for i, token in enumerate(ids) if token in stops), None)
     box_at = first_complete_box_token_count(tok, ids) if forced else None
@@ -115,8 +127,8 @@ def _generate_batch(model, tok, prompts, cfg, forced=False, return_audit=False):
     sample = g.temperature > 0 and not forced
     # The published generation config enables sampling. Reset its warpers for greedy runs.
     options = dict(temperature=g.temperature, top_p=g.top_p, top_k=0) if sample else dict(temperature=1., top_p=1.)
-    stopping = (StoppingCriteriaList([_AnswerBoxStoppingCriteria(tok, width)])
-                if forced else None)
+    criterion = _AnswerBoxStoppingCriteria(tok, width) if forced else None
+    stopping = StoppingCriteriaList([criterion]) if criterion else None
     kwargs = dict(input_ids=inputs, attention_mask=mask, do_sample=sample,
                   max_new_tokens=limit, pad_token_id=pad, eos_token_id=eos,
                   return_dict_in_generate=False, output_scores=False, **options)
@@ -124,8 +136,9 @@ def _generate_batch(model, tok, prompts, cfg, forced=False, return_audit=False):
         kwargs["stopping_criteria"] = stopping
     sequences = model.generate(**kwargs)
     results = []
-    for row in sequences[:, width:].cpu().tolist():
-        raw_ids, raw_reason = _raw_generation_row(row, tok, eos, limit, forced)
+    for index, row in enumerate(sequences[:, width:].cpu().tolist()):
+        stop_length = criterion.stop_lengths.get(index) if criterion else None
+        raw_ids, raw_reason = _raw_generation_row(row, tok, eos, limit, forced, stop_length)
         if forced:
             results.append(answer_box_audit(tok, raw_ids, raw_reason))
         else:

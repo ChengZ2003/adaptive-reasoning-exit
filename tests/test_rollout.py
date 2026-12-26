@@ -272,6 +272,17 @@ def test_raw_generation_keeps_eos_for_auditing_but_effective_cost_stops_at_box(t
     assert audit["effective_termination_reason"] == "answer_box"
 
 
+def test_online_answer_box_stop_wins_over_immediate_pad_eos(tok):
+    criterion = _AnswerBoxStoppingCriteria(tok, 2)
+    closed = tok.encode("42}", add_special_tokens=False)
+    row = torch.tensor([[0, 0] + closed + [tok.eos_token_id]])
+    assert criterion(row, None).tolist() == [True]
+    assert criterion.stop_lengths == {0: len(closed)}
+    raw, reason = _raw_generation_row(row[0, 2:].tolist(), tok, tok.eos_token_id, 64, True,
+                                      criterion.stop_lengths[0])
+    assert raw == closed and reason == "answer_box"
+
+
 def test_forced_generation_installs_per_sequence_stop_only_forced(tok, cfg, tiny, monkeypatch):
     calls = []
 

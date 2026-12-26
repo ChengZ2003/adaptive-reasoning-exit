@@ -26,11 +26,22 @@ def _replay_answer(row, item, tok):
     }
 
 
+def _replay_native(row):
+    """Regrade the native final segment without changing trajectory or cost."""
+    answer, status = grade(
+        row["final_segment"], row["reference_answer"], row["dataset"], row["truncated"]
+    )
+    row["full_answer"] = answer
+    row["full_status"] = status
+    row["full_correct"] = status == "correct"
+
+
 def replay_rows(rows, tok):
     """Return a new list with answer-box stopping applied. Inputs are untouched."""
     replayed = []
     for original in rows:
         row = deepcopy(original)
+        _replay_native(row)
         row["forced_answers"] = [
             {**_replay_answer(row, item, tok), "candidate_id": item["candidate_id"]}
             for item in row["forced_answers"]
@@ -40,9 +51,13 @@ def replay_rows(rows, tok):
             for item in row["fixed_answers"]
         ]
         if row["full_short_applicable"]:
+            raw_ids = row.get("full_short_raw_generated_token_ids")
+            raw_reason = row.get("full_short_raw_termination_reason")
             item = {
-                "generated_token_ids": row["full_short_generated_token_ids"],
-                "termination_reason": row["full_short_termination_reason"],
+                "generated_token_ids": (row["full_short_generated_token_ids"]
+                                         if raw_ids is None else raw_ids),
+                "termination_reason": (row["full_short_termination_reason"]
+                                       if raw_reason is None else raw_reason),
             }
             short = _replay_answer(row, item, tok)
             for key in (

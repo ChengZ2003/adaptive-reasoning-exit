@@ -120,6 +120,6 @@ python -m early_exit replay-forced \
   --summary /tmp/pilot50-v4-replay/pilot.json
 ```
 
-Pilot50 的离线回放应在 MATH-500 的 86 个自然候选中得到 31 个正确强制回答，`earliest_correct_thinking_saving` 约为 40.19%。这只是旧缓存的协议复核，不是新的模型实验。
+回放会用当前 `grade()` 重判 Full-Native 的 `final_segment`，只更新统一判分标签，不改变原始轨迹或生成成本。在线生成还记录答案框停止长度，用于区分 PAD 等于 EOS 时的补齐 token。Pilot50 的离线回放应在 MATH-500 的 86 个自然候选中得到 31 个正确强制回答，`earliest_correct_thinking_saving` 约为 40.19%。这只是旧缓存的协议复核，不是新的模型实验。
 - 修改探针或评估阈值可以从训练或回放阶段开始。避免多个进程同时写同一 JSONL。保存实验目录时连同配置、源信息、二进制张量与清单一起保留。
 - 前版已在 T4 上完成 5 题 Smoke。新版的 Full-Short、候选覆盖率与 GPU 性能仍需验证。OOF 是开发集诊断，GSM8K test 留待后续独立评估。

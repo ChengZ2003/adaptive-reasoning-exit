@@ -85,7 +85,7 @@ $$
 
 独立指标 `earliest_correct_thinking_saving` 只使用自然候选的强制回答标签。令 $T_i$ 为原始思考长度，$t_i^*$ 为按 token 顺序首次答对的位置。没有候选或没有任何候选答对时，取 $t_i^*=T_i$，该题节省量为零。分母为组内全部题的原始思考 token 总数，若为零则返回 `null`。
 
-旧版 Pilot 缓存可以使用 `replay-forced` 在 CPU 上派生 v4 结果。回放读取旧记录的原始强制续写 token，按同一答案框检查器截断到首个完整闭合点，然后重新判分。输入 JSONL 保持不变，回放输出必须写到独立路径。已有 Pilot50 缓存的 MATH-500 回放基准是 86 个自然候选、31 个正确强制回答，`earliest_correct_thinking_saving` 约为 40.19%。该数字用于协议回归检查，不代表重新生成。
+旧版 Pilot 缓存可以使用 `replay-forced` 在 CPU 上派生 v4 结果。回放读取旧记录的原始强制续写 token，按同一答案框检查器截断到首个完整闭合点，然后重新判分。Full-Native 也使用当前 `grade()` 重判原始 `final_segment`，只更新统一判分标签，不修改原始轨迹和生成成本。输入 JSONL 保持不变，回放输出必须写到独立路径。在线生成通过停止条件记录答案框闭合长度，PAD 等于 EOS 时不会把补齐 token 记作真实 EOS。已有 Pilot50 缓存的 MATH-500 回放基准是 86 个自然候选、31 个正确强制回答，`earliest_correct_thinking_saving` 约为 40.19%。该数字用于协议回归检查，不代表重新生成。
 
 $$
  R_{\rm earliest}=\frac{\sum_i (T_i-t_i^*)}{\sum_i T_i}.
