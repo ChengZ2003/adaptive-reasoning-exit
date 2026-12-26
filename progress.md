@@ -1,5 +1,13 @@
 # 项目进展
 
+## PR #3 · 答案框停止协议与 Pilot50 离线回放
+
+基于最新 `main`，保留 `37887a2` 判分修复的等价提交 `9de3500`。将缓存版本更新为 `rollout-v4`，MATH-500 预设使用 4096 token、8 个候选和 8 个最早位置。Forced Exit、Fixed Budget 与 Full-Short 从注入的 `\\boxed{` 开始匹配首个完整答案框，支持嵌套与转义花括号，按序列停止并保存原始终止审计字段。新增 CPU 离线 `replay-forced`，不覆盖原始 Pilot50 文件。
+
+使用既有 Pilot50 缓存回放后，MATH-500 的自然候选正确强制回答为 31/86，`earliest_correct_thinking_saving` 为 40.1928%。回放派生文件保存在本地临时目录，原始 ZIP 和 JSONL 未修改。GPU 未申请。
+
+追加修复将 Full-Native 的原始 `final_segment` 纳入当前判分器回放，同时保持轨迹和生成成本不变。Full-Short 重复回放优先复用 raw token 和终止字段。在线答案框停止记录每个序列的闭合长度，避免 PAD 等于 EOS 时把补齐误记为真实 EOS。完整 CPU 测试 148 项通过，统一回放得到 GSM8K Native 22/30、MATH-500 Native 10/20。
+
 ## PR #2 · 跨 GPU 续跑与最早正确退出
 
 在 `ed565b3` 上补充实际精度校验。采集追加前核对已有 `model_dtype` 和加载后的模型，特征提取检查全部输入与已有特征记录。精度不一致时保留原输出和配置。缓存格式、指纹和实验设置不变。

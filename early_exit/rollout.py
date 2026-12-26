@@ -2,6 +2,7 @@
 from dataclasses import asdict
 from pathlib import Path
 import torch
+from transformers.generation.stopping_criteria import StoppingCriteria, StoppingCriteriaList
 
 from .answer import extract_reference_answer, grade
 from .candidates import find_candidates
@@ -26,8 +27,94 @@ def trim_generated(ids, eos, limit):
     return ids, "max_new_tokens"
 
 
+def first_complete_box_token_count(tok, token_ids):
+    """Return the first token count that closes the injected ``\\boxed{``.
+
+    The opening brace is supplied by ``forced_exit_suffix``.  Prefix decoding
+    at every token keeps the check correct when a brace or a backslash is split
+    across tokenizer boundaries.
+    """
+    for count in range(1, len(token_ids) + 1):
+        text = _decode(tok, token_ids[:count])
+        depth, escaped = 1, False
+        for char in text:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return count
+    return None
+
+
+def answer_box_audit(tok, raw_token_ids, raw_termination_reason):
+    """Trim a forced answer at its first complete box and retain raw metadata."""
+    raw_ids = list(map(int, raw_token_ids))
+    box_count = first_complete_box_token_count(tok, raw_ids)
+    closed = box_count is not None
+    effective_ids = raw_ids[:box_count] if closed else raw_ids
+    return {
+        "generated_token_ids": effective_ids,
+        "generated_length": len(effective_ids),
+        "raw_generated_token_ids": raw_ids,
+        "raw_generated_length": len(raw_ids),
+        "raw_termination_reason": raw_termination_reason,
+        "answer_box_closed": closed,
+        "answer_box_token_count": box_count,
+        "effective_termination_reason": "answer_box" if closed else raw_termination_reason,
+        "truncated": raw_termination_reason == "max_new_tokens" and not closed,
+    }
+
+
+class _AnswerBoxStoppingCriteria(StoppingCriteria):
+    """Stop each forced sequence independently after its first closed box."""
+
+    def __init__(self, tok, prompt_length):
+        self.tok = tok
+        self.prompt_length = prompt_length
+        self.stop_lengths = {}
+
+    def __call__(self, input_ids, scores, **kwargs):
+        stopped = []
+        for index, row in enumerate(input_ids):
+            count = first_complete_box_token_count(self.tok, row[self.prompt_length:].tolist())
+            stopped.append(count is not None)
+            if count is not None:
+                self.stop_lengths.setdefault(index, count)
+        return torch.tensor(stopped, dtype=torch.bool, device=input_ids.device)
+
+
+def _raw_generation_row(row, tok, eos, limit, forced, answer_box_stop_length=None):
+    """Recover a raw stop reason from an online HF batch output.
+
+    ``answer_box_stop_length`` comes from the stopping criterion. It is needed
+    when PAD equals EOS, because a finished row can contain EOS-valued padding
+    immediately after its answer box. Historical replay does not call this
+    helper and instead trusts the cached raw termination fields.
+    """
+    ids = list(map(int, row))
+    if forced and answer_box_stop_length is not None:
+        if not 0 < answer_box_stop_length <= len(ids):
+            raise ValueError("Invalid online answer-box stop length")
+        return ids[:answer_box_stop_length], "answer_box"
+    stops = {eos} if isinstance(eos, int) else set(eos)
+    eos_at = next((i for i, token in enumerate(ids) if token in stops), None)
+    box_at = first_complete_box_token_count(tok, ids) if forced else None
+    if forced and box_at is not None and (eos_at is None or box_at < eos_at):
+        return ids[:box_at], "answer_box"
+    if eos_at is not None:
+        return ids[:eos_at + 1], "eos"
+    if len(ids) != limit:
+        raise ValueError("Unrecognised generation stop without EOS, answer box, or length limit")
+    return ids, "max_new_tokens"
+
+
 @torch.inference_mode()
-def _generate_batch(model, tok, prompts, cfg, forced=False):
+def _generate_batch(model, tok, prompts, cfg, forced=False, return_audit=False):
     g = cfg.generation
     limit = g.exit_max_new_tokens if forced else g.max_new_tokens
     width = max(map(len, prompts))
@@ -40,10 +127,25 @@ def _generate_batch(model, tok, prompts, cfg, forced=False):
     sample = g.temperature > 0 and not forced
     # The published generation config enables sampling. Reset its warpers for greedy runs.
     options = dict(temperature=g.temperature, top_p=g.top_p, top_k=0) if sample else dict(temperature=1., top_p=1.)
-    sequences = model.generate(input_ids=inputs, attention_mask=mask, do_sample=sample,
-                               max_new_tokens=limit, pad_token_id=pad, eos_token_id=eos,
-                               return_dict_in_generate=False, output_scores=False, **options)
-    return [trim_generated(row, eos, limit) for row in sequences[:, width:].cpu().tolist()]
+    criterion = _AnswerBoxStoppingCriteria(tok, width) if forced else None
+    stopping = StoppingCriteriaList([criterion]) if criterion else None
+    kwargs = dict(input_ids=inputs, attention_mask=mask, do_sample=sample,
+                  max_new_tokens=limit, pad_token_id=pad, eos_token_id=eos,
+                  return_dict_in_generate=False, output_scores=False, **options)
+    if stopping is not None:
+        kwargs["stopping_criteria"] = stopping
+    sequences = model.generate(**kwargs)
+    results = []
+    for index, row in enumerate(sequences[:, width:].cpu().tolist()):
+        stop_length = criterion.stop_lengths.get(index) if criterion else None
+        raw_ids, raw_reason = _raw_generation_row(row, tok, eos, limit, forced, stop_length)
+        if forced:
+            results.append(answer_box_audit(tok, raw_ids, raw_reason))
+        else:
+            results.append((raw_ids, raw_reason))
+    if return_audit:
+        return results
+    return [(x["generated_token_ids"], x["raw_termination_reason"]) if forced else x for x in results]
 
 
 def _assemble_rollout(item, prompt, ids, result, tok, cfg):
@@ -101,24 +203,26 @@ def _force_batch(rows, model, tok, cfg):
         batch = jobs[offset:offset + size]
         contexts = [forced_input(row["prompt_token_ids"], row["generated_token_ids"], t,
                                  row["suffix_token_ids"]) for row, t, *_ in batch]
-        results = _generate_batch(model, tok, contexts, cfg, forced=True)
-        for (row, t, candidate, fixed, short), (ids, reason) in zip(batch, results, strict=True):
-            text = _decode(tok, ids[:-1] if reason == "eos" else ids)
+        results = _generate_batch(model, tok, contexts, cfg, forced=True, return_audit=True)
+        for (row, t, candidate, fixed, short), audit in zip(batch, results, strict=True):
+            ids = audit["generated_token_ids"]
+            text = _decode(tok, ids)
             region = row["forced_exit_suffix"].split("</think>")[-1] + text
-            truncated = reason == "max_new_tokens"
+            truncated = audit["truncated"]
             answer, status = grade(region, row["reference_answer"], row["dataset"],
                                    truncated, cfg.answer_tolerance)
             result = dict(token_index=t, answer_text=text, answer=answer, status=status,
-                          correct=status == "correct", generated_token_ids=ids, generated_length=len(ids),
-                          termination_reason=reason, truncated=truncated,
-                          suffix_token_count=row["suffix_token_count"])
+                          correct=status == "correct", suffix_token_count=row["suffix_token_count"],
+                          termination_reason=audit["raw_termination_reason"], **audit)
             if candidate:
                 row["forced_answers"].append({**result, "candidate_id": candidate["candidate_id"]})
             if fixed:
                 row["fixed_answers"].append({**result, "budget": t})
             if short:
                 for key in ("answer", "correct", "status", "generated_length", "generated_token_ids",
-                            "answer_text", "termination_reason"):
+                            "answer_text", "termination_reason", "truncated", "raw_generated_token_ids",
+                            "raw_generated_length", "raw_termination_reason", "answer_box_closed",
+                            "answer_box_token_count", "effective_termination_reason"):
                     row[f"full_short_{key}"] = result[key]
 
 

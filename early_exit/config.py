@@ -8,7 +8,7 @@ from .io import config_hash, write_json
 MODEL_ID = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
 REVISION = "ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562"
 DEPTHS = ("0.25", "0.50", "0.75", "1.00")
-ROLLOUT_VERSION = "rollout-v3"
+ROLLOUT_VERSION = "rollout-v4"
 CUES = ("wait", "hmm", "alternatively", "let's check", "let us check", "double check", "double-check")
 
 
@@ -86,7 +86,13 @@ class ExperimentConfig:
                                                   max_candidates=6, earliest_tokens=[]),
                        fixed_budgets=[64, 128, 256, 512])
         if dataset == "math500":
-            return cls()
+            return cls(
+                generation=GenerationConfig(max_new_tokens=4096),
+                candidates=CandidateConfig(
+                    max_candidates=8,
+                    earliest_tokens=[96, 224, 416, 704, 1088, 1664, 2560, 3456],
+                ),
+            )
         raise ValueError(f"Unknown pilot dataset: {dataset}")
 
     def to_dict(self):

@@ -13,7 +13,9 @@ $$
 
 ## 轨迹和判分
 
-完整生成与强制续写最多分别为 2048 和 64 token。生成时左 padding，并显式构造 attention mask。按批次的输入宽度截取新增部分，再逐样本按首个有效 EOS 截断，兼容多个 EOS 和 PAD 等于 EOS。若 EOS 正好出现在最后一步，终止原因仍为 `eos`。首个 EOS 计入生成成本，右侧补齐不计。若无 EOS 且耗尽限额，记 `max_new_tokens`。其他未知停止原因会报错。
+完整生成与强制续写最多分别为配置中的完整上限和 64 token。生成时左 padding，并显式构造 attention mask。Native 按批次的输入宽度截取新增部分，再逐样本按首个有效 EOS 截断，兼容多个 EOS 和 PAD 等于 EOS。Forced Exit、Fixed Budget 和 Full-Short 从注入的 `\\boxed{` 开始扫描答案框，按解码后的 token 前缀维护花括号深度。嵌套花括号会增加深度，奇数个反斜杠后的花括号视为转义，token 恰好包含首个闭合花括号时也计入结果。每个序列在首个完整答案框后独立停止。若 64 token 内没有闭合答案框，记 `truncated`。若 EOS 正好出现在最后一步，终止原因仍为 `eos`。首个 EOS 计入生成成本，右侧补齐不计。若无 EOS 且耗尽限额，记 `max_new_tokens`。其他未知停止原因会报错。
+
+强制回答同时保存有效续写和原始停止审计字段。`generated_token_ids` 与 `generated_length` 截止首个完整答案框，`raw_generated_token_ids` 与 `raw_generated_length` 保留模型返回的原始序列，`raw_termination_reason` 保留原始终止信息，`effective_termination_reason` 可为 `answer_box`。Native 不安装答案框停止条件，协议保持原样。
 
 用原始 ID 定位首个 `</think>`，解码保留特殊标记。`reasoning` 截止于关闭标记之前，`final_segment` 从其后开始，均不含终止 EOS。未关闭思考时最终区为空。总生成长度等于推理、关闭标记、最终回答和 EOS 四段长度之和。完整答案仅从最终区解析。缓存包括原始解答、规范化标准答案、原始模型文本和解析结果。
 
@@ -21,13 +23,15 @@ GSM8K 取 `####` 后的标准答案，完整与强制回答共用同一参考。
 
 GSM8K 额外识别单一数值后分隔的英文计数名词，如 `12\text{ students}` 和 `42 marbles`。除已知单位外，只接受一个符合常见复数形式的词、部分不规则复数或 1 后的少数常见单数名词。数字间的 LaTeX 薄空格按千分位解析，如 `1\,200`。含多项、运算符、附着的单字母变量或不合法数字分组时，不用此规则简化。MATH-500 不使用该扩展。
 
+两套数据都支持 Markdown 标题 `**Answer:**` 与 `**Final Answer:**`，保留标题后的完整表达式。GSM8K 另识别 `1,\!350` 中的千位排版和 `40\ \text{minutes}` 中单位前的转义空格。仍检查数字分组和单位，不从任意句子猜取数字，也不做小时与分钟之间的换算。既有缓存保留采集时的标签，复核历史结果时请记录判分代码版本。新旧判分结果应放在不同目录。
+
 判分状态为 `correct`、`incorrect`、`parse_failed` 或 `truncated`。后两种保守记为未答对并单列统计。即使截断前曾出现数字或答案框，也不将截断判为正确。人工分析应优先排除格式、解析或截断造成的错误，单独核查真实纠错行为。
 
 ## 自然候选与精确预算
 
 按生成顺序对推理区原始 token IDs 做流式解码。`DecodeStream` 缓冲不完整的多字节字符，线索匹配只读取有界左侧上下文和当前 token。默认线索包括 wait、hmm、alternatively、let's check、let us check、double check、double-check 及空行。命中时保留整个 token，并用已选前缀解码校验展示边界。不会为判断右词界而查看下一个 token，因此一个尚未生成完的长词也可能在前缀上触发。
 
-GSM8K Pilot 首个候选最早在第 32 个 token，间隔至少 24，最多 6 个，`earliest_tokens=[]`。MATH-500 Pilot 沿用原配置，最早 96，间隔至少 96，最多 5 个，按序号限定最早位置 96、224、416、704、1088。序列最终长度和答案区不参与选点。
+GSM8K Pilot 首个候选最早在第 32 个 token，间隔至少 24，最多 6 个，`earliest_tokens=[]`。MATH-500 Pilot 的完整生成上限为 4096，最早 96，间隔至少 96，最多 8 个，按序号限定最早位置 96、224、416、704、1088、1664、2560、3456。序列最终长度和答案区不参与选点。
 
 精确预算取自配置的 `fixed_budgets`，随每题记录。GSM8K 预设为 64、128、256、512，MATH-500 为 256、512、1024。达到预算时恰好在该位置强制回答，未达到则按对应基线保留完整回答。空列表关闭固定预算。自然候选、预算和 Full-Short 在同题同一位置只续写一次，结果按用途分别记录。探针、自然覆盖率和 Oracle 都只考虑自然候选。
 
@@ -80,6 +84,8 @@ $$
 对每个基线分别筛选。仅当该基线答对、自然候选强制回答也答对且生成成本严格更低时，选择总生成成本最低的候选，平局取最早位置。其余题沿用该基线。两项 `thinking_oracle_saving` 和 `total_oracle_saving` 分别将同一组 Oracle 决策代入上式的思考和总量节省率。两种基线的正确性和成本可能不同，允许选中不同候选。`oracle_token_saving` 保留 Native 总量口径。人工回归例中，两题各生成 1000 token，只有一题能在 100 处用 20 个续写 token 正确退出，节省率为 $1-(120+1000)/2000=44\%$。
 
 独立指标 `earliest_correct_thinking_saving` 只使用自然候选的强制回答标签。令 $T_i$ 为原始思考长度，$t_i^*$ 为按 token 顺序首次答对的位置。没有候选或没有任何候选答对时，取 $t_i^*=T_i$，该题节省量为零。分母为组内全部题的原始思考 token 总数，若为零则返回 `null`。
+
+旧版 Pilot 缓存可以使用 `replay-forced` 在 CPU 上派生 v4 结果。回放读取旧记录的原始强制续写 token，按同一答案框检查器截断到首个完整闭合点，然后重新判分。Full-Native 也使用当前 `grade()` 重判原始 `final_segment`，只更新统一判分标签，不修改原始轨迹和生成成本。输入 JSONL 保持不变，回放输出必须写到独立路径。在线生成通过停止条件记录答案框闭合长度，PAD 等于 EOS 时不会把补齐 token 记作真实 EOS。已有 Pilot50 缓存的 MATH-500 回放基准是 86 个自然候选、31 个正确强制回答，`earliest_correct_thinking_saving` 约为 40.19%。该数字用于协议回归检查，不代表重新生成。
 
 $$
  R_{\rm earliest}=\frac{\sum_i (T_i-t_i^*)}{\sum_i T_i}.

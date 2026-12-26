@@ -2,14 +2,16 @@ from dataclasses import asdict
 
 import pytest
 import torch
+from transformers.generation.stopping_criteria import StoppingCriteriaList
 
 from early_exit.candidates import find_candidates
 from early_exit.config import CandidateConfig
 from early_exit.io import read_jsonl, write_jsonl
 from early_exit.modeling import extract_batch_features, extract_forward_features, model_dtype
 from early_exit.prompting import build_prompt
-from early_exit.rollout import (_assemble_rollout, _force_batch, _generate_batch,
-                                collect_jsonl, trim_generated)
+from early_exit.rollout import (_AnswerBoxStoppingCriteria, _assemble_rollout, _force_batch,
+                                _generate_batch, _raw_generation_row, answer_box_audit, collect_jsonl,
+                                first_complete_box_token_count, trim_generated)
 
 ITEM = dict(question_id="g0", question="How many?", answer="Natalia sold 48/2 = 24 clips.\n#### 72")
 
@@ -52,7 +54,8 @@ def test_template_single_bos_and_exact_continuations(tok, cfg, scripted, tmp_pat
     assert second["full_correct"] and second["full_short_status"] == "incorrect"
     for row, context in zip((first, second), scripted.calls[1][2:], strict=True):
         t = row["reasoning_token_count"]
-        assert row["full_short_applicable"] and row["full_short_generated_length"] == 4
+        assert row["full_short_applicable"] and row["full_short_generated_length"] == 3
+        assert row["full_short_raw_generated_length"] == 4
         assert context == row["prompt_token_ids"] + row["generated_token_ids"][:t] + row["suffix_token_ids"]
         assert tok.decode(context).count("</think>") == 1
         assert row["generated_length"] == row["reasoning_token_count"] + row["final_answer_token_count"] + 2
@@ -220,3 +223,89 @@ def test_truncated_forced_not_counted_correct(tok, cfg, scripted):
     assert item["generated_length"] == 2 and item["answer_text"] == "71"
     assert row["full_short_status"] == "truncated" and not row["full_short_correct"]
     assert row["full_short_generated_token_ids"] == item["generated_token_ids"]
+
+
+def test_answer_box_parser_handles_nested_and_escaped_braces(tok):
+    examples = [
+        (r"42}", 3),
+        (r"\\frac{1}{2}}", None),
+        (r"\\frac{1}{2}} trailing", None),
+        (r"\{literal\} }", None),
+        (r"\\{literal\\} }", None),
+    ]
+    for text, expected in examples:
+        ids = tok.encode(text, add_special_tokens=False)
+        count = first_complete_box_token_count(tok, ids)
+        if expected is None:
+            assert count is not None
+            assert tok.decode(ids[:count], skip_special_tokens=False,
+                              clean_up_tokenization_spaces=False).endswith("}")
+        else:
+            assert count == expected
+
+
+def test_answer_box_audit_trims_cost_but_keeps_raw_generation(tok):
+    ids = tok.encode(r"42}\n\nextra", add_special_tokens=False)
+    audit = answer_box_audit(tok, ids, "max_new_tokens")
+    assert audit["answer_box_closed"] and audit["generated_length"] < audit["raw_generated_length"]
+    assert audit["truncated"] is False
+    assert audit["raw_termination_reason"] == "max_new_tokens"
+    assert audit["effective_termination_reason"] == "answer_box"
+
+
+def test_unclosed_answer_box_within_forced_budget_stays_truncated(tok):
+    ids = tok.encode("x" * 64, add_special_tokens=False)
+    audit = answer_box_audit(tok, ids, "max_new_tokens")
+    assert not audit["answer_box_closed"]
+    assert audit["generated_length"] == audit["raw_generated_length"] == 64
+    assert audit["effective_termination_reason"] == "max_new_tokens"
+    assert audit["truncated"]
+
+
+def test_raw_generation_keeps_eos_for_auditing_but_effective_cost_stops_at_box(tok):
+    ids = tok.encode("42}", add_special_tokens=False) + [tok.eos_token_id]
+    effective, reason = _raw_generation_row(ids, tok, tok.eos_token_id, 64, True)
+    audit = answer_box_audit(tok, effective, reason)
+    assert reason == "eos"
+    assert audit["raw_generated_length"] == 4
+    assert audit["generated_length"] == 3
+    assert audit["effective_termination_reason"] == "answer_box"
+
+
+def test_online_answer_box_stop_wins_over_immediate_pad_eos(tok):
+    criterion = _AnswerBoxStoppingCriteria(tok, 2)
+    closed = tok.encode("42}", add_special_tokens=False)
+    row = torch.tensor([[0, 0] + closed + [tok.eos_token_id]])
+    assert criterion(row, None).tolist() == [True]
+    assert criterion.stop_lengths == {0: len(closed)}
+    raw, reason = _raw_generation_row(row[0, 2:].tolist(), tok, tok.eos_token_id, 64, True,
+                                      criterion.stop_lengths[0])
+    assert raw == closed and reason == "answer_box"
+
+
+def test_forced_generation_installs_per_sequence_stop_only_forced(tok, cfg, tiny, monkeypatch):
+    calls = []
+
+    def generate(input_ids, attention_mask, **kwargs):
+        calls.append(kwargs)
+        response = tok.encode("42}", add_special_tokens=False) + [tok.eos_token_id]
+        return torch.cat([input_ids, torch.tensor([response] * input_ids.shape[0])], dim=1)
+
+    monkeypatch.setattr(tiny, "generate", generate)
+    prompt = [[tok.bos_token_id]]
+    _generate_batch(tiny, tok, prompt, cfg, forced=False)
+    _generate_batch(tiny, tok, prompt, cfg, forced=True, return_audit=True)
+    assert "stopping_criteria" not in calls[0]
+    assert isinstance(calls[1]["stopping_criteria"], StoppingCriteriaList)
+    assert len(calls[1]["stopping_criteria"]) == 1
+
+
+def test_answer_box_stopping_is_per_sequence(tok):
+    criterion = _AnswerBoxStoppingCriteria(tok, 2)
+    closed = tok.encode(r"42}", add_special_tokens=False)
+    open_box = tok.encode(r"42", add_special_tokens=False)
+    width = max(len(closed), len(open_box))
+    rows = [[0, 0] + closed + [tok.pad_token_id] * (width - len(closed)),
+            [0, 0] + open_box + [tok.pad_token_id] * (width - len(open_box))]
+    result = criterion(torch.tensor(rows), None)
+    assert result.tolist() == [True, False]

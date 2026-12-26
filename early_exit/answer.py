@@ -5,7 +5,7 @@ import re
 
 _HASH = re.compile(r"####[ \t]*([^\n]+)")
 _BOX = re.compile(r"\\boxed\s*\{")
-_FINAL = re.compile(r"(?:final answer|answer)\s*(?:is|:|=)\s*([^\n]+)", re.I)
+_FINAL = re.compile(r"(?:\*\*(?:final )?answer:\*\*|(?:final )?answer\s*(?:is|:|=))\s*([^\n]+)", re.I)
 _NUMBER = r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
 _UNITS = r"(?:dollars?|cents?|usd|kg|g|km|m|cm|mm|lbs?|oz|miles?|feet|ft|inches|hours?|minutes?|seconds?|days?|years?|liters?|apples?|clips?|people|books?)"
 _GSM_UNIT = re.compile(rf"(?<![a-z])({_UNITS})(?:\^([23]))?$", re.I)
@@ -76,6 +76,9 @@ def _strip_gsm_unit(value):
 
 def _numeric(value, allow_units):
     if allow_units:
+        # TeX can tighten a thousands comma or add a space before a unit.
+        value = re.sub(r"(?<=\d),\\!(?=\d)", ",", value)
+        value = re.sub(r"(?<=\d)\\[ \t]+(?=\\(?:text|mathrm)\{)", " ", value)
         # Let _NUMBER enforce groups of three. Never join arbitrary spaced digits.
         value = re.sub(r"(?<=\d)[ \t]*\\,[ \t]*(?=\d)", ",", value)
     value = value.replace(r"\,", " ").replace(r"\$", "").strip()
