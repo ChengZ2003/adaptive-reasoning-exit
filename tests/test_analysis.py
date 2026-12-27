@@ -1,7 +1,8 @@
 import pytest
 
 from early_exit.analysis import (align_predictions, choose_threshold, compare_policies, failure_cases,
-                                 fixed_budget_choice, pilot_summary, replay_policy, write_failure_html)
+                                 fixed_budget_choice, natural_budget_choice, pilot_summary, replay_policy,
+                                 replay_probe_budget, write_failure_html)
 from early_exit.metrics import summarize_policy
 
 
@@ -283,3 +284,70 @@ def test_confidence_cutoff_must_be_a_probability(value, tmp_path):
         compare_policies([row], {"linear": records(row, [.9])}, high_confidence_threshold=value)
     with pytest.raises(ValueError, match="High-confidence"):
         write_failure_html([], tmp_path / "wrong.html", high_confidence_threshold=value)
+
+
+def test_natural_budget_uses_first_observed_candidate_without_future_length():
+    row = question(points=((3000, True, 4), (1664, False, 4), (100, True, 4)), length=5000)
+    row["candidates"] = list(reversed(row["candidates"]))
+    row["reasoning_token_count"] = 5000
+    assert natural_budget_choice(row, 1664)["token_index"] == 1664
+    row["reasoning_token_count"] = 100
+    assert natural_budget_choice(row, 1664)["token_index"] == 1664
+    assert natural_budget_choice(question(points=((100, True, 4),), length=200), 1664) is None
+
+
+def test_compare_policies_adds_budget_variants():
+    row = question(points=((100, True, 4), (1664, True, 4)), length=2000, budgets=(256,))
+    preds = records(row, [.1, .1])
+    names = [x["policy"] for x in compare_policies([row], {"linear": preds},
+                                                     natural_budgets=[1664], probe_budgets=[1664])]
+    assert "natural_1664" in names and "linear_budget_1664" in names
+
+
+def test_probe_budget_is_first_time_order_trigger():
+    row = question(points=((100, False, 4), (1664, True, 4), (2000, True, 4)), length=2200)
+    pairs = list(zip(row["forced_answers"], records(row, [.1, .2, .9])))
+    assert replay_probe_budget(pairs, 1664, .8)["token_index"] == 1664
+    assert replay_probe_budget(pairs, 1664, .05)["token_index"] == 100
+    assert replay_probe_budget(pairs[:1], 1664, .8) is None
+
+
+def test_policy_breakdown_and_truncation_saving():
+    good = question("good", points=((100, False, 4),), length=400)
+    bad = question("bad", full=False, points=((100, True, 4),), length=400)
+    bad["full_status"] = "incorrect"
+    cut = question("cut", full=False, points=((100, True, 4),), length=400)
+    cut.update(full_status="truncated", truncated=True)
+    choices = {r["question_id"]: r["forced_answers"][0] for r in (good, bad, cut)}
+    result = summarize_policy([good, bad, cut], "probe", choices)
+    assert result["original_correct_early_wrong_count"] == 1
+    assert result["original_valid_wrong_early_correct_count"] == 1
+    assert result["original_truncated_early_correct_count"] == 1
+    assert result["token_saving_by_truncation"]["vs_full_native"]["truncated"]["saved_tokens"] > 0
+
+
+def test_grouped_saving_matches_top_level_and_baselines_are_zero():
+    rows = [question("a", points=((100, True, 4),), length=400),
+            question("b", points=(), length=200)]
+    native = summarize_policy(rows, "full_native", {r["question_id"]: None for r in rows})
+    short = summarize_policy(rows, "full_short", {r["question_id"]: None for r in rows})
+    for result in (native, short):
+        for baseline in ("vs_full_native", "vs_full_short"):
+            groups = result["token_saving_by_truncation"][baseline]
+            assert sum(g["used_tokens"] for g in groups.values()) == result[baseline]["total_generated_tokens"]
+            expected_baseline = sum(r["generated_length"] if baseline == "vs_full_native"
+                                    else (r["reasoning_token_count"] + r["full_short_generated_length"]
+                                          if r["full_short_applicable"] else r["generated_length"])
+                                    for r in rows)
+            assert sum(g["baseline_tokens"] for g in groups.values()) == expected_baseline
+            assert sum(g["saved_tokens"] for g in groups.values()) == (
+                expected_baseline - result[baseline]["total_generated_tokens"]
+            )
+        assert result["vs_full_native"]["token_reduction"] == (0 if result["policy"] == "full_native" else
+                                                                  result["vs_full_native"]["token_reduction"])
+    assert native["vs_full_native"]["token_reduction"] == 0
+    assert short["vs_full_short"]["token_reduction"] == 0
+    assert all(g["saving"] in (0, None)
+               for g in native["token_saving_by_truncation"]["vs_full_native"].values())
+    assert all(g["saving"] in (0, None)
+               for g in short["token_saving_by_truncation"]["vs_full_short"].values())

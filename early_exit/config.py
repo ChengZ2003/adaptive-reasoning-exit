@@ -59,6 +59,12 @@ class ProbeConfig:
     c: float = 1.0
     depth: str = "1.00"
 
+    @classmethod
+    def formal_independent(cls):
+        """Frozen development-to-independent-test probe settings."""
+        return cls(depth="all", epochs=100, batch_size=32, patience=10,
+                   max_harmful_exit_rate=0.1, hidden_dim=32, seed=42)
+
 
 @dataclass
 class ExperimentConfig:

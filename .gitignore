@@ -70,6 +70,7 @@ weights/
 # Experiment outputs, caches, logs and generated reports
 outputs/*
 !outputs/.gitkeep
+*.zip
 runs/
 artifacts/
 cache/
