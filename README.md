@@ -105,6 +105,52 @@ python -m early_exit failure-html --rollouts outputs/gsm/features.jsonl \
 
 离线打开 `outputs/dev/failures.html`。页面统计全部有害退出，并优先展开首次退出概率达到高置信度界限的有效错答。其他有效错答、解析失败和截断分别折叠。解析失败与截断仍按未答对计入策略指标。没有探针概率的基线，其高置信度计数为 `null`。
 
+### 自然预算与探针融合
+
+自然预算只在已经观察到的自然候选处检查预算。对预算 `B`，按候选 token 顺序取首个 `t >= B` 的候选。没有这样的候选时保持 Full-Native，不会读取最终思考长度来合成退出点。
+
+```bash
+python -m early_exit compare-policies --rollouts outputs/math/features.jsonl \
+  --predictions outputs/dev/probes/linear_oof.jsonl outputs/dev/probes/mlp_oof.jsonl \
+  --natural-budgets 1664 3456 --probe-budgets 1664 3456 \
+  --out outputs/dev/budget-policies.json
+```
+
+`mlp_budget_1664` 按时间顺序首次满足 `p_t >= tau` 或 `t >= 1664` 时退出。预算触发同样要求存在自然候选，仍然保留首次触发规则。摘要还给出结果翻转计数，以及按 Native 截断状态分开的 `token_saving_by_truncation`。
+
+## 6. 独立测试集流程（仅预留）
+
+开发集探针训练完成后，可以在开发题内部固定训练和验证划分，保存单一 probe、标准化参数、阈值、数据 ID 和配置。当前实验不读取这些测试集。
+
+```bash
+python -m early_exit train-independent --input outputs/dev/candidates.jsonl \
+  --feature mlp --config outputs/math.json --out outputs/dev/mlp_frozen.json
+python -m early_exit predict --input outputs/test/candidates.jsonl \
+  --probe outputs/dev/mlp_frozen.json --out outputs/test/mlp_predictions.jsonl
+```
+
+`predict` 会拒绝与 `development_ids` 相交的输入。GSM8K 官方 test 预留 100 题，MATH-500 的固定随机排列在开发集前 100 题后用 `--skip 100 --size 50` 预留 50 题。只生成数据文件，不代表已运行测试。
+
+```bash
+python -m early_exit prepare-data --dataset gsm8k_test --size 100 --seed 42 \
+  --out outputs/data/gsm8k-test100.jsonl
+python -m early_exit prepare-data --dataset math500_spare --size 50 --skip 100 --seed 42 \
+  --out outputs/data/math500-spare50.jsonl
+```
+
+## 7. Probe 检查延迟微基准
+
+`scripts/benchmark_probe_latency.py` 比较复用逐题 FP16 hidden-state 文件和重新编码原始前缀后使用相同 probe 的延迟、forward 次数及估算计算量。它不实现在线解码，也不在测试中申请 GPU。
+
+```bash
+python scripts/benchmark_probe_latency.py --rollouts outputs/math/features.jsonl \
+  --probe outputs/dev/probes/mlp_frozen.json --config outputs/math.json --iterations 5 --device cuda
+```
+
+## 8. 结果包校验
+
+结果 ZIP 内的 `SHA256SUMS` 不列自身，也不把外部 ZIP 摘要写回包内，避免自校验循环。解压后运行 `shasum -a 256 -c SHA256SUMS`。对外分发的 ZIP 另在包外运行 `shasum -a 256 path/to/results.zip`。
+
 ## 缓存与续跑
 
 - 在中断的阶段重复同一条命令。`--limit` 只限制本轮新增题数。完整缓存命中时不会加载模型。上面的 GSM8K 缓存只按 5 → 30 → 300 扩充，扩充后需要重做小规模阶段时请使用单独目录。

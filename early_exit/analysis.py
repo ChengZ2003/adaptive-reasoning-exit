@@ -118,6 +118,32 @@ def fixed_budget_choice(row, budget):
     return matches[0]
 
 
+def natural_budget_choice(row, budget):
+    """Return the first observed natural candidate at or after ``budget``.
+
+    This is deliberately an *observed-candidate* policy.  It never looks at
+    the eventual reasoning length to decide whether to exit.  A missing
+    candidate means that the caller should keep the Full-Native result.
+    """
+    if type(budget) is not int or budget < 1:
+        raise ValueError("Natural budget must be a positive integer")
+    labels = {item["candidate_id"]: item for item in row.get("forced_answers", [])}
+    points = row.get("candidates", [])
+    if len(labels) != len(points):
+        raise ValueError(f"Candidate/label misalignment for {row.get('question_id')}")
+    observed = []
+    for point in points:
+        cid = point["candidate_id"]
+        item = labels.get(cid)
+        if item is None or item.get("token_index") != point.get("token_index"):
+            raise ValueError(f"Candidate/label misalignment for {row.get('question_id')}")
+        observed.append(item)
+    for item in sorted(observed, key=lambda value: value["token_index"]):
+        if item["token_index"] >= budget:
+            return item
+    return None
+
+
 def align_predictions(rollouts, predictions):
     """Strict one-to-one join. Input order and candidate ID order are immaterial."""
     if not rollouts:
@@ -165,7 +191,38 @@ def replay_policy(pairs, threshold=None):
     return None
 
 
-def compare_policies(rollouts, predictions, threshold=None, high_confidence_threshold=DEFAULT_HIGH_CONFIDENCE):
+def replay_probe_budget(pairs, budget, threshold=None):
+    """Replay a probe with a hard natural-candidate budget.
+
+    Candidates are traversed in observed token order.  The first candidate
+    whose calibrated probability reaches the threshold *or* whose token index
+    reaches the budget is selected.  The absence of such an observed point is
+    an abstention, which the caller charges as Full-Native.
+    """
+    if type(budget) is not int or budget < 1:
+        raise ValueError("Probe budget must be a positive integer")
+    if threshold is not None and not 0 <= threshold <= 1:
+        raise ValueError("Fixed threshold must be between 0 and 1")
+    for item, pred in sorted(pairs, key=lambda pair: pair[0]["token_index"]):
+        cutoff = pred["threshold"] if threshold is None else threshold
+        # The budget is evaluated only at an observed natural candidate.  It
+        # does not synthesize a hidden, future checkpoint at exactly B.
+        if pred["probability"] >= cutoff or item["token_index"] >= budget:
+            return {**item, "exit_probability": pred["probability"],
+                    "budget_triggered": item["token_index"] >= budget and pred["probability"] < cutoff}
+    return None
+
+
+def evaluate_budget_policies(rollouts, predictions, natural_budgets=(), probe_budgets=(),
+                             threshold=None, high_confidence_threshold=DEFAULT_HIGH_CONFIDENCE):
+    """Evaluate natural and probe-budget policies through one replay entry point."""
+    return compare_policies(rollouts, predictions, threshold, high_confidence_threshold,
+                            natural_budgets, probe_budgets)
+
+
+def compare_policies(rollouts, predictions, threshold=None,
+                     high_confidence_threshold=DEFAULT_HIGH_CONFIDENCE,
+                     natural_budgets=(), probe_budgets=()):
     if not rollouts:
         raise ValueError("Empty evaluation set")
     if any("full_short_applicable" not in r or "fixed_budgets" not in r for r in rollouts):
@@ -186,18 +243,48 @@ def compare_policies(rollouts, predictions, threshold=None, high_confidence_thre
     budgets = set.intersection(*(set(r["fixed_budgets"]) for r in rollouts))
     for b in sorted(budgets):
         choices[f"fixed_{b}"] = {r["question_id"]: fixed_budget_choice(r, b) for r in rollouts}
+    aligned_predictions = {}
     for name, records in predictions.items():
         aligned = align_predictions(rollouts, records)
         if name in choices or any(x["feature"] != name for x in records):
             raise ValueError("Incorrect policy name")
         choices[name] = {qid: replay_policy(pairs, threshold) for qid, pairs in aligned.items()}
+        aligned_predictions[name] = aligned
+
+    for budget in natural_budgets:
+        if type(budget) is not int or budget < 1:
+            raise ValueError("Natural budgets must be positive integers")
+        name = f"natural_{budget}"
+        if name in choices:
+            raise ValueError(f"Duplicate policy name {name}")
+        choices[name] = {r["question_id"]: natural_budget_choice(r, budget) for r in rollouts}
+
+    for budget in probe_budgets:
+        if type(budget) is not int or budget < 1:
+            raise ValueError("Probe budgets must be positive integers")
+        for probe_name, aligned in aligned_predictions.items():
+            name = f"{probe_name}_budget_{budget}"
+            if name in choices:
+                raise ValueError(f"Duplicate policy name {name}")
+            choices[name] = {
+                qid: replay_probe_budget(pairs, budget, threshold)
+                for qid, pairs in aligned.items()
+            }
     results = []
     for name, decisions in choices.items():
-        confidence = high_confidence_threshold if name in predictions else None
+        confidence = (high_confidence_threshold
+                      if name in predictions or any(name == f"{probe}_budget_{budget}"
+                                                    for probe in predictions
+                                                    for budget in probe_budgets)
+                      else None)
         stats = summarize_policy(rollouts, name, decisions, high_confidence_threshold=confidence)
         if name in predictions:
             stats["threshold"] = threshold if threshold is not None else "per_fold"
             stats["fold_thresholds"] = {p["fold"]: p["threshold"] for p in predictions[name]}
+        elif any(name == f"{probe}_budget_{budget}" for probe in predictions for budget in probe_budgets):
+            probe_name = name.rsplit("_budget_", 1)[0]
+            stats["threshold"] = threshold if threshold is not None else "per_fold"
+            stats["fold_thresholds"] = {p["fold"]: p["threshold"] for p in predictions[probe_name]}
         results.append(stats)
     return results
 

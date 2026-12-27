@@ -71,6 +71,13 @@ def test_cli_end_to_end_oof_and_html(pipeline, tmp_path, cfg):
     with pytest.raises(ValueError, match="OOF"):
         predict.main(["--input", str(table), "--probe", str(probes / "linear_fold0_probe.json"),
                       "--out", str(tmp_path / "in_sample.jsonl")])
+    frozen = tmp_path / "frozen.json"
+    run("train-independent", "--input", table, "--feature", "linear", "--out", frozen)
+    frozen_artifact = read_json(frozen)
+    assert frozen_artifact["training_ids"] and frozen_artifact["validation_ids"]
+    assert frozen_artifact["mean"] and frozen_artifact["scale"]
+    with pytest.raises(ValueError, match="OOF"):
+        run("predict", "--input", table, "--probe", frozen, "--out", tmp_path / "frozen-oof.jsonl")
     mlp = probes / "mlp_oof.jsonl"
     predictions = list(read_jsonl(mlp))
     assert len(predictions) == 20
@@ -99,6 +106,13 @@ def test_cli_end_to_end_oof_and_html(pipeline, tmp_path, cfg):
     write_jsonl(mlp, predictions[1:])
     with pytest.raises(ValueError, match="Missing"):
         run(*render)
+
+
+def test_natural_budget_cli_does_not_require_predictions(pipeline, tmp_path):
+    rollouts = pipeline[3]
+    out = tmp_path / "natural.json"
+    run("compare-policies", "--rollouts", rollouts, "--natural-budgets", 64, "--out", out)
+    assert any(row["policy"] == "natural_64" for row in read_json(out))
 
 
 def test_failure_html_matches_policy_counts_and_custom_cutoff(pipeline, tmp_path):
@@ -296,3 +310,13 @@ def test_nested_samples_and_dataset_boundaries():
     assert all(q["question_id"] == f"gsm8k:train:{q['source_index']}" for q in gsm[2])
     item, = sample_rows([dict(problem="?", answer="2", solution="steps")], "math500", 1, 42)
     assert item["exploratory"] and item["standard_answer"] == "2" and item["answer"] == "steps"
+
+
+def test_reserved_math_rows_follow_after_development_prefix():
+    data = [dict(problem=str(i), answer=str(i), solution="steps") for i in range(300)]
+    development = list(sample_rows(data, "math500", 100, 42))
+    spare = list(sample_rows(data, "math500_spare", 50, 42, skip=100))
+    assert not {row["source_index"] for row in development} & {row["source_index"] for row in spare}
+    assert [row["source_index"] for row in spare] == [
+        row["source_index"] for row in list(sample_rows(data, "math500", 150, 42))[100:]
+    ]

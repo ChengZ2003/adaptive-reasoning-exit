@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from early_exit import cli
 from early_exit.cli import main
 from early_exit.config import ExperimentConfig
 from early_exit.io import read_jsonl, write_jsonl
@@ -53,3 +54,10 @@ def test_independent_pilot_presets_and_cache_key(tmp_path):
 def test_invalid_budgets(values):
     with pytest.raises(ValueError, match="fixed_budgets"):
         ExperimentConfig(fixed_budgets=values)
+
+
+def test_reserved_sources_are_exposed_without_running_them():
+    from early_exit.data import SOURCES
+    assert "gsm8k_test" in SOURCES and "math500_spare" in SOURCES
+    assert cli.build_parser().parse_args(["prepare-data", "--dataset", "gsm8k_test",
+                                          "--size", "100", "--skip", "0", "--out", "x"]).skip == 0

@@ -64,6 +64,10 @@ $$
 - 校准在 0 和所有不同验证概率上逐题回放，先排除有害退出率超过上限（默认 5%）的阈值，再最大化退出覆盖率。覆盖率相同时选有害退出率更低的阈值，两项均相同时选更高的阈值。无可行退出或验证集无完整答对题时使用刚大于 1 的可表示浮点数，禁止退出。该约束是内部验证经验值，不提供外折风险保证。
 - `*_oof.jsonl` 按题号和候选号关联，检查缓存键、位置、概率、折号及同折阈值一致性。重复、缺失或多余预测均报错。按真实 `token_index` 递增，首次 $\hat p_t\ge \tau_{\mathrm{fold}}$ 即退出。未触发或无候选则保留完整回答。另可显式指定固定阈值。开发集回放使用折外预测。候选级 ROC AUC 由 sklearn 计算，并列同分按秩处理。单类别输出 `auc=null` 和 `auc_defined=false`。
 
+自然预算策略只检查观察到的自然候选，取首个 $t\ge B$ 的候选，缺少该候选时回退 Full-Native。它不会使用未来的完整思考长度来合成退出点。Probe + Budget 按时间顺序在首个 $\hat p_t\ge\tau$ 或 $t\ge B$ 的自然候选处退出。两者都不满足时保留 Full-Native。
+
+开发集完成后可使用 `train-independent` 固定单一训练/验证拆分，保存 probe 权重、StandardScaler 的 mean/scale、阈值、题目 ID、配置和表哈希。`predict` 只接受与开发题完全不相交的候选表。GSM8K 官方 test 100 题与 MATH-500 未使用的 50 题只在数据源层预留，本阶段不读取。
+
 ## 成本与双基线回放
 
 对每个基线 $b$，记第 $i$ 题完整生成成本为 $F_i^b$，在 $t$ 位置强制续写长度为 $A_{it}$。Native 的成本为原 `generated_length`，Short 适用时为 $T_i+A_{iT_i}$。固定预算与探针在两组回放中使用相同的退出决定。未触发的题使用相应基线的成本和正确性。令 $D_i$ 为策略实际思考长度，按全部题的总量计算
@@ -78,6 +82,12 @@ $$
 
 - `thinking_tokens` 与 `final_answer_tokens` 相加等于 `total_generated_tokens`。这里的回答成本包含所有思考以外的生成 token，包括 Native 生成的关闭标记和实际生成的 EOS。原始轨迹的 `final_answer_token_count` 仍只记答案正文。
 - `injected_suffix_tokens` 单列注入的输入。强制退出或使用短回答时各计一次 $|S|$。`processed_tokens` 为总生成加注入，`processed_token_reduction` 的基线也计入相应后缀。均不含公共 prompt、离线采集开销或探针开销，不能直接换算成 GPU 加速比。
+
+策略摘要还报告原本正确而早停答错、原本有效错答而早停答对、原本截断而早停答对的计数，并把节省 token 按 Native 截断状态拆成 truncated / not_truncated 两组。每组保留题数、退出数、基线/实际/节省 token 和占总节省的比例。
+
+## Probe 检查延迟微基准
+
+`scripts/benchmark_probe_latency.py` 不是在线解码实现。它在小样本上测量两条检查路径。复用路径读取已有逐题 FP16 hidden-state 缓存并调用冻结 probe，重新编码路径使用原始 prompt 与完整生成 ID 重新执行前向，再从同一候选处调用同一个 probe。输出复用/重编码延迟、额外延迟、forward 次数、候选数和基于序列长度与隐藏维数的粗略计算量估计。估计量用于相对比较，不能替代 GPU profiler。
 
 ## Pilot 与保守 Oracle
 

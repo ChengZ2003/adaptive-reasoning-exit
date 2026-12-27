@@ -1,5 +1,13 @@
 # 项目进展
 
+## PR #4 · 自然预算、Probe + Budget 与独立集流程
+
+当前分支 `feat/natural-budget-test-eval` 基于合并后的 PR #3 `f477d76`，本轮未申请 GPU、未读取独立测试集，也未修改 `main`。新增自然候选预算和 Probe + Budget 首次触发回放，策略摘要增加结果翻转拆分及按截断状态的 token 节省贡献。新增 `train-independent` / `predict` 的冻结探针流程，预留 GSM8K test 100 题和 MATH-500 shuffle 后的 50 题，并加入 `scripts/benchmark_probe_latency.py` 微基准。
+
+本地可见的 Pilot50 缓存仍是旧的 `rollout-v3` 20 题 MATH 结果，未包含本轮要求的 100 题开发集或 OOF 预测。用当前代码对该缓存做了保守离线检查，MATH 的最大自然候选 token 只有 1184，因此 Natural Budget 1664 / 3456 均为 Full-Native 回退，不能用于验证用户给出的目标百分比。没有把目标数值写入代码或伪造实验结果。拿到对应的 rollout-v4 开发集和 OOF 文件后可直接使用 README 中的 `compare-policies` 命令复算。
+
+新增测试后本地完整测试为 158 项通过。
+
 ## PR #3 · 答案框停止协议与 Pilot50 离线回放
 
 基于最新 `main`，保留 `37887a2` 判分修复的等价提交 `9de3500`。将缓存版本更新为 `rollout-v4`，MATH-500 预设使用 4096 token、8 个候选和 8 个最早位置。Forced Exit、Fixed Budget 与 Full-Short 从注入的 `\\boxed{` 开始匹配首个完整答案框，支持嵌套与转义花括号，按序列停止并保存原始终止审计字段。新增 CPU 离线 `replay-forced`，不覆盖原始 Pilot50 文件。
