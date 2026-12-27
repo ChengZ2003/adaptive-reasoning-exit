@@ -92,8 +92,15 @@ def _compare(actual, baseline):
     }
 
 
-def _token_saving_breakdown(rows, choices, short):
-    """Split saved generated tokens by the Native truncation status."""
+def _token_saving_breakdown(rows, choices, *, actual_short, baseline_short):
+    """Split a policy's baseline comparison by Native truncation status.
+
+    ``choices`` is the actual first-exit decision map.  A ``None`` decision
+    uses the requested Full-Native or Full-Short cost, while an exit always
+    uses its forced-answer cost.  Keeping actual and baseline modes explicit
+    prevents Full-Native/Full-Short cross-comparisons from silently using the
+    wrong denominator.
+    """
     groups = {
         "truncated": {"n": 0, "exit_count": 0, "baseline_tokens": 0,
                       "used_tokens": 0, "saved_tokens": 0},
@@ -103,16 +110,16 @@ def _token_saving_breakdown(rows, choices, short):
     for row in rows:
         key = "truncated" if row["truncated"] else "not_truncated"
         group = groups[key]
-        baseline = full_result(row, short)[1]
+        baseline = full_result(row, baseline_short)[1]
         item = choices.get(row["question_id"])
-        used = exit_cost(item) if item is not None else baseline
+        used = exit_cost(item) if item is not None else full_result(row, actual_short)[1]
         group["n"] += 1
         group["exit_count"] += item is not None
         group["baseline_tokens"] += baseline
         group["used_tokens"] += used
         group["saved_tokens"] += baseline - used
     for group in groups.values():
-        group["saving"] = saving(group["saved_tokens"], group["baseline_tokens"])
+        group["saving"] = saving(group["used_tokens"], group["baseline_tokens"])
     total_saved = sum(group["saved_tokens"] for group in groups.values())
     for group in groups.values():
         group["saved_token_share"] = (group["saved_tokens"] / total_saved
@@ -155,9 +162,22 @@ def summarize_policy(rows, policy, choices, high_confidence_threshold=None, *, s
                 breakdown["original_truncated_early_correct_count"] += 1
             if row["full_status"] == "parse_failed" and item["correct"]:
                 breakdown["original_parse_failed_early_correct_count"] += 1
-    truncation_groups = _token_saving_breakdown(rows, choices, short=False)
-    short_decisions = choices if short_choices is None else short_choices
-    short_truncation_groups = _token_saving_breakdown(rows, short_decisions, short=True)
+    if policy == "full_native":
+        native_decisions, native_actual_short = choices, False
+        short_decisions, short_actual_short = choices, False
+    elif policy == "full_short":
+        native_decisions, native_actual_short = choices, True
+        short_decisions, short_actual_short = choices, True
+    else:
+        native_decisions, native_actual_short = choices, False
+        short_decisions = choices if short_choices is None else short_choices
+        short_actual_short = True
+    truncation_groups = _token_saving_breakdown(
+        rows, native_decisions, actual_short=native_actual_short, baseline_short=False
+    )
+    short_truncation_groups = _token_saving_breakdown(
+        rows, short_decisions, actual_short=short_actual_short, baseline_short=True
+    )
     return {
         "policy": policy, "n": n, **vs_native,
         "vs_full_native": vs_native, "vs_full_short": _compare(on_short, short),

@@ -24,46 +24,83 @@ def _sync(device):
         torch.cuda.synchronize()
 
 
-def _vectors(rows, probe_state, base_dir):
+def _candidate_records(rows, limit):
+    records = []
+    for row in rows:
+        generated = row["generated_token_ids"]
+        for index, candidate in enumerate(row.get("candidates", [])):
+            token_index = int(candidate["token_index"])
+            if token_index < 1 or token_index > len(generated):
+                raise ValueError(f"Candidate outside generated prefix for {row['question_id']}")
+            records.append((row, index, token_index))
+            if len(records) >= limit:
+                return records
+    return records
+
+
+def _vectors(records, probe_state, base_dir):
     feature, depth = probe_state["feature"], probe_state.get("depth", "1.00")
     outputs, candidates = [], 0
     depth_index = {"0.25": 0, "0.50": 1, "0.75": 2, "1.00": 3}
-    valid_rows = [row for row in rows if row.get("candidates")]
-    for row in valid_rows:
-        if not row.get("candidates"):
-            continue
+    for row, index, token_index in records:
         tensor_path = base_dir / row["hidden_state_cache_file"]
         payload = torch.load(tensor_path, map_location="cpu", weights_only=True)
         hidden = payload["hidden_states"].numpy()
         if len(row.get("candidate_features", [])) != len(row["candidates"]):
             raise ValueError(f"Candidate feature mismatch for {row['question_id']}")
-        for index, item in enumerate(row.get("candidate_features", [])):
-            candidates += 1
-            if feature == "length":
-                outputs.append([float(row["candidates"][index]["token_index"])])
-            elif feature == "entropy":
-                outputs.append([float(item["entropy"])])
-            else:
-                value = hidden[index].reshape(-1) if depth == "all" else hidden[index, depth_index[depth]]
-                outputs.append(value.astype(np.float32))
+        item = row["candidate_features"][index]
+        candidates += 1
+        if feature == "length":
+            outputs.append([float(token_index)])
+        elif feature == "entropy":
+            outputs.append([float(item["entropy"])])
+        else:
+            value = hidden[index].reshape(-1) if depth == "all" else hidden[index, depth_index[depth]]
+            outputs.append(value.astype(np.float32))
     return outputs, candidates
 
 
-def _reencode_inputs(rows):
+def _reencode_inputs(records):
     batch = []
-    for row in rows:
+    for row, _, token_index in records:
         prompt = row["prompt_token_ids"]
-        generated = row["generated_token_ids"]
+        generated = row["generated_token_ids"][:token_index]
         ids = prompt + generated
-        positions = [len(prompt) + c["token_index"] - 1 for c in row["candidates"]]
-        if positions:
-            batch.append((ids, positions))
+        batch.append((ids, [len(ids) - 1]))
     return batch
 
 
-def benchmark(rows, probe_state, base_dir, iterations, device, cfg_path=None):
+def _probe_vectors(encoded, probe_state):
+    feature = probe_state["feature"]
+    depth = probe_state.get("depth", "1.00")
+    depth_index = {"0.25": 0, "0.50": 1, "0.75": 2, "1.00": 3}
+    vectors = []
+    entropies = []
+    for hidden, entropy in encoded:
+        vectors.extend(hidden)
+        entropies.extend(entropy)
+    if feature in ("linear", "mlp"):
+        return [v.reshape(-1).numpy() if depth == "all" else v[depth_index[depth]].numpy()
+                for v in vectors]
+    if feature == "entropy":
+        return [[float(x)] for x in entropies]
+    # Length is supplied by the caller because it is not a model output.
+    return None
+
+
+def benchmark(rows, probe_state, base_dir, iterations, device, cfg_path=None,
+              max_candidates=30, batch_size=1, warmup=1):
+    if max_candidates < 1 or batch_size < 1 or warmup < 0:
+        raise ValueError("max_candidates, batch_size and warmup must be non-negative/positive")
     probe = load_probe(probe_state["state"])
-    reuse_x, candidate_count = _vectors(rows, probe_state, base_dir)
+    records = _candidate_records(rows, max_candidates)
+    reuse_x, candidate_count = _vectors(records, probe_state, base_dir)
+    if not reuse_x:
+        raise ValueError("No candidates selected")
+    reuse_scores = np.asarray(probe.predict_proba(reuse_x), dtype=np.float64)
+    _sync(device)
+    for _ in range(warmup):
+        probe.predict_proba(reuse_x)
     _sync(device)
     start = time.perf_counter()
     for _ in range(iterations):
@@ -73,37 +110,49 @@ def benchmark(rows, probe_state, base_dir, iterations, device, cfg_path=None):
 
     cfg = ExperimentConfig.load(cfg_path).generation if cfg_path else ExperimentConfig().generation
     cfg.device_map = {"": device} if str(device).startswith("cuda") else device
-    tokenizer, model = load_causal_lm(cfg)
-    inputs = _reencode_inputs(rows)
+    _, model = load_causal_lm(cfg)
+    inputs = _reencode_inputs(records)
+    reencode_scores = None
+    def run_reencode():
+        nonlocal reencode_scores
+        encoded = []
+        for start_index in range(0, len(inputs), batch_size):
+            encoded.extend(extract_batch_features(model, inputs[start_index:start_index + batch_size]))
+        vectors = _probe_vectors(encoded, probe_state)
+        if vectors is None:
+            vectors = [[float(token_index)] for _, _, token_index in records]
+        reencode_scores = np.asarray(probe.predict_proba(vectors), dtype=np.float64)
+    _sync(device)
+    for _ in range(warmup):
+        run_reencode()
     _sync(device)
     start = time.perf_counter()
     for _ in range(iterations):
-        encoded = extract_batch_features(model, inputs)
-        flat = []
-        for (vectors, entropies), row in zip(encoded, [r for r in rows if r.get("candidates")], strict=True):
-            for index, vector in enumerate(vectors):
-                if probe_state["feature"] in ("linear", "mlp"):
-                    depth = probe_state.get("depth", "1.00")
-                    depth_index = {"0.25": 0, "0.50": 1, "0.75": 2, "1.00": 3}
-                    flat.append(vector.reshape(-1).numpy() if depth == "all"
-                                else vector[depth_index[depth]].numpy())
-                elif probe_state["feature"] == "length":
-                    flat.append([float(row["candidates"][index]["token_index"])])
-                else:
-                    flat.append([float(entropies[index])])
-        probe.predict_proba(flat)
+        run_reencode()
     _sync(device)
     reencode_ms = (time.perf_counter() - start) * 1000 / iterations
-    hidden_width = int(reuse_x[0].shape[-1]) if reuse_x and hasattr(reuse_x[0], "shape") else 1
+    if not np.allclose(reuse_scores, reencode_scores, rtol=1e-4, atol=1e-5):
+        raise ValueError("Reuse and re-encode probe probabilities differ")
+    prefix_tokens = sum(len(ids) for ids, _ in inputs)
+    batch_count = (len(inputs) + batch_size - 1) // batch_size
     return {
         "reuse_latency_ms": reuse_ms,
         "reencode_latency_ms": reencode_ms,
         "extra_latency_ms": reencode_ms - reuse_ms,
         "reuse_forward_count": 0,
-        "reencode_forward_count": len(inputs),
+        "reencode_forward_count": iterations * batch_count,
+        "warmup_forward_count": warmup * batch_count,
+        "measured_reencode_forward_count": iterations * batch_count,
+        "warmup_iterations": warmup,
         "candidate_count": candidate_count,
-        "estimated_reuse_flops": candidate_count * hidden_width * 2,
-        "estimated_reencode_flops": sum(len(ids) for ids, _ in inputs) * hidden_width * 2,
+        "reuse_forward_tokens": 0,
+        "reencode_forward_tokens": iterations * prefix_tokens,
+        "extra_processing_tokens": iterations * prefix_tokens,
+        "prefix_tokens_per_candidate": prefix_tokens / candidate_count,
+        "reencode_forward_tokens_per_candidate": iterations * prefix_tokens / candidate_count,
+        "extra_processing_tokens_per_candidate": iterations * prefix_tokens / candidate_count,
+        "reuse_average_latency_ms_per_candidate": reuse_ms / candidate_count,
+        "reencode_average_latency_ms_per_candidate": reencode_ms / candidate_count,
         "device": str(device),
         "dtype": str(model.dtype),
     }
@@ -116,6 +165,9 @@ def main(argv=None):
     parser.add_argument("--config")
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--max-candidates", type=int, default=30)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--warmup", type=int, default=1)
     args = parser.parse_args(argv)
     if args.iterations < 1:
         parser.error("--iterations must be positive")
@@ -123,7 +175,8 @@ def main(argv=None):
     if not rows:
         raise ValueError("Empty rollout file")
     state = read_json(args.probe)
-    result = benchmark(rows, state, Path(args.rollouts).parent, args.iterations, args.device, args.config)
+    result = benchmark(rows, state, Path(args.rollouts).parent, args.iterations, args.device, args.config,
+                       args.max_candidates, args.batch_size, args.warmup)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return result
 

@@ -120,11 +120,11 @@ python -m early_exit compare-policies --rollouts outputs/math/features.jsonl \
 
 ## 6. 独立测试集流程（仅预留）
 
-开发集探针训练完成后，可以在开发题内部固定训练和验证划分，保存单一 probe、标准化参数、阈值、数据 ID 和配置。当前实验不读取这些测试集。
+开发集探针训练完成后，可以使用正式独立评估配置在开发题内部固定训练和验证划分，保存单一 probe、标准化参数、阈值、数据 ID 和配置。正式配置为 `depth=all, epochs=100, batch_size=32, patience=10, max_harmful_exit_rate=0.1, hidden_dim=32, seed=42`。当前实验不读取这些测试集。
 
 ```bash
 python -m early_exit train-independent --input outputs/dev/candidates.jsonl \
-  --feature mlp --config outputs/math.json --out outputs/dev/mlp_frozen.json
+  --feature mlp --formal-independent --out outputs/dev/mlp_frozen.json
 python -m early_exit predict --input outputs/test/candidates.jsonl \
   --probe outputs/dev/mlp_frozen.json --out outputs/test/mlp_predictions.jsonl
 ```
@@ -140,11 +140,12 @@ python -m early_exit prepare-data --dataset math500_spare --size 50 --skip 100 -
 
 ## 7. Probe 检查延迟微基准
 
-`scripts/benchmark_probe_latency.py` 比较复用逐题 FP16 hidden-state 文件和重新编码原始前缀后使用相同 probe 的延迟、forward 次数及估算计算量。它不实现在线解码，也不在测试中申请 GPU。
+`python -m scripts.benchmark_probe_latency` 比较复用逐题 FP16 hidden-state 文件和重新编码同一批候选前缀后使用相同 probe 的延迟。默认最多 30 个候选、T4 batch size 为 1，支持 warmup、CUDA 同步和概率一致性检查。每个候选只重新编码 prompt 加当前候选之前的生成前缀。输出每候选平均延迟、实际 forward 次数和额外处理 token，不报告 estimated FLOPs。
 
 ```bash
-python scripts/benchmark_probe_latency.py --rollouts outputs/math/features.jsonl \
-  --probe outputs/dev/probes/mlp_frozen.json --config outputs/math.json --iterations 5 --device cuda
+python -m scripts.benchmark_probe_latency --rollouts outputs/math/features.jsonl \
+  --probe outputs/dev/probes/mlp_frozen.json --config outputs/math.json --iterations 5 \
+  --max-candidates 30 --batch-size 1 --warmup 1 --device cuda
 ```
 
 ## 8. 结果包校验

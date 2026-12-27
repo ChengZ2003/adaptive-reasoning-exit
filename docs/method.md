@@ -66,7 +66,7 @@ $$
 
 自然预算策略只检查观察到的自然候选，取首个 $t\ge B$ 的候选，缺少该候选时回退 Full-Native。它不会使用未来的完整思考长度来合成退出点。Probe + Budget 按时间顺序在首个 $\hat p_t\ge\tau$ 或 $t\ge B$ 的自然候选处退出。两者都不满足时保留 Full-Native。
 
-开发集完成后可使用 `train-independent` 固定单一训练/验证拆分，保存 probe 权重、StandardScaler 的 mean/scale、阈值、题目 ID、配置和表哈希。`predict` 只接受与开发题完全不相交的候选表。GSM8K 官方 test 100 题与 MATH-500 未使用的 50 题只在数据源层预留，本阶段不读取。
+开发集完成后可使用 `train-independent --formal-independent` 固定正式配置和单一训练/验证拆分。配置为 `depth=all, epochs=100, batch_size=32, patience=10, max_harmful_exit_rate=0.1, hidden_dim=32, seed=42`。命令保存 probe 权重、StandardScaler 的 mean/scale、阈值、题目 ID、配置和表哈希。`predict` 只接受与开发题完全不相交的候选表。GSM8K 官方 test 100 题与 MATH-500 未使用的 50 题只在数据源层预留，本阶段不读取。
 
 ## 成本与双基线回放
 
@@ -87,7 +87,7 @@ $$
 
 ## Probe 检查延迟微基准
 
-`scripts/benchmark_probe_latency.py` 不是在线解码实现。它在小样本上测量两条检查路径。复用路径读取已有逐题 FP16 hidden-state 缓存并调用冻结 probe，重新编码路径使用原始 prompt 与完整生成 ID 重新执行前向，再从同一候选处调用同一个 probe。输出复用/重编码延迟、额外延迟、forward 次数、候选数和基于序列长度与隐藏维数的粗略计算量估计。估计量用于相对比较，不能替代 GPU profiler。
+`python -m scripts.benchmark_probe_latency` 不是在线解码实现。它在小样本上测量两条检查路径。复用路径读取已有逐题 FP16 hidden-state 缓存并调用冻结 probe，重新编码路径对同一批候选逐个使用 prompt 加上该候选之前的生成前缀，再调用同一个 probe。默认最多 30 个候选和 batch size 1，支持 warmup、CUDA 同步和概率一致性检查。输出复用/重编码延迟、每候选平均延迟、实际 forward 次数和额外处理 token，不使用 estimated FLOPs。
 
 ## Pilot 与保守 Oracle
 

@@ -56,6 +56,13 @@ def test_invalid_budgets(values):
         ExperimentConfig(fixed_budgets=values)
 
 
+def test_formal_independent_probe_config():
+    cfg = ExperimentConfig().probe.formal_independent()
+    assert (cfg.depth, cfg.epochs, cfg.batch_size, cfg.patience,
+            cfg.max_harmful_exit_rate, cfg.hidden_dim, cfg.seed) == (
+                "all", 100, 32, 10, .1, 32, 42)
+
+
 def test_reserved_sources_are_exposed_without_running_them():
     from early_exit.data import SOURCES
     assert "gsm8k_test" in SOURCES and "math500_spare" in SOURCES

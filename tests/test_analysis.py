@@ -324,3 +324,30 @@ def test_policy_breakdown_and_truncation_saving():
     assert result["original_valid_wrong_early_correct_count"] == 1
     assert result["original_truncated_early_correct_count"] == 1
     assert result["token_saving_by_truncation"]["vs_full_native"]["truncated"]["saved_tokens"] > 0
+
+
+def test_grouped_saving_matches_top_level_and_baselines_are_zero():
+    rows = [question("a", points=((100, True, 4),), length=400),
+            question("b", points=(), length=200)]
+    native = summarize_policy(rows, "full_native", {r["question_id"]: None for r in rows})
+    short = summarize_policy(rows, "full_short", {r["question_id"]: None for r in rows})
+    for result in (native, short):
+        for baseline in ("vs_full_native", "vs_full_short"):
+            groups = result["token_saving_by_truncation"][baseline]
+            assert sum(g["used_tokens"] for g in groups.values()) == result[baseline]["total_generated_tokens"]
+            expected_baseline = sum(r["generated_length"] if baseline == "vs_full_native"
+                                    else (r["reasoning_token_count"] + r["full_short_generated_length"]
+                                          if r["full_short_applicable"] else r["generated_length"])
+                                    for r in rows)
+            assert sum(g["baseline_tokens"] for g in groups.values()) == expected_baseline
+            assert sum(g["saved_tokens"] for g in groups.values()) == (
+                expected_baseline - result[baseline]["total_generated_tokens"]
+            )
+        assert result["vs_full_native"]["token_reduction"] == (0 if result["policy"] == "full_native" else
+                                                                  result["vs_full_native"]["token_reduction"])
+    assert native["vs_full_native"]["token_reduction"] == 0
+    assert short["vs_full_short"]["token_reduction"] == 0
+    assert all(g["saving"] in (0, None)
+               for g in native["token_saving_by_truncation"]["vs_full_native"].values())
+    assert all(g["saving"] in (0, None)
+               for g in short["token_saving_by_truncation"]["vs_full_short"].values())

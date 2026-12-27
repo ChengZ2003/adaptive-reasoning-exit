@@ -75,6 +75,8 @@ def build_parser():
     p.add_argument("--feature", choices=FEATURES, required=True)
     p.add_argument("--config")
     p.add_argument("--depth", choices=("0.25", "0.50", "0.75", "1.00", "all"))
+    p.add_argument("--formal-independent", action="store_true",
+                   help="Use the frozen independent-test settings")
     p = sub.add_parser("predict", help="Apply a frozen probe to disjoint candidate features")
     p.add_argument("--input", required=True)
     p.add_argument("--probe", required=True)
@@ -136,7 +138,10 @@ def main(argv=None):
         from dataclasses import replace
         from .config import ProbeConfig
         from .independent import train_independent_table
-        cfg = ExperimentConfig.load(args.config).probe if args.config else ProbeConfig()
+        if args.formal_independent and args.config:
+            raise ValueError("Choose --formal-independent or --config, not both")
+        cfg = (ProbeConfig.formal_independent() if args.formal_independent
+               else ExperimentConfig.load(args.config).probe if args.config else ProbeConfig())
         if args.depth is not None:
             cfg = replace(cfg, depth=args.depth)
         train_independent_table(args.input, args.out, args.feature, cfg)

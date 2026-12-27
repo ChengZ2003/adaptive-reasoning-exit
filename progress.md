@@ -1,5 +1,13 @@
 # 项目进展
 
+## PR #4 follow-up · 分组成本与微基准修复
+
+根据独立 Review 继续在 `feat/natural-budget-test-eval` 修改，未 merge、未申请 GPU。分组 saving 现在统一调用 `saving(used_tokens, baseline_tokens)`，Full-Native / Full-Short 交叉基线分别按实际使用的基线成本计算，回归测试检查分组汇总与顶层指标一致以及自身比较为零节省。
+
+Probe 微基准改为 `python -m scripts.benchmark_probe_latency`，默认最多 30 个候选、batch size 1。复用和重编码使用同一候选集合及同一 Probe，重编码只使用 prompt 加当前候选前缀，加入 warmup、CUDA 同步、概率一致性检查、每候选延迟、实际 forward 次数和额外处理 token，移除 estimated FLOPs。新增 CPU tiny-model 端到端测试。
+
+正式独立 Probe 配置通过 `ProbeConfig.formal_independent()` 和 `--formal-independent` 加载，参数固定为 `depth=all, epochs=100, batch_size=32, patience=10, max_harmful_exit_rate=0.1, hidden_dim=32, seed=42`。
+
 ## PR #4 · 自然预算、Probe + Budget 与独立集流程
 
 当前分支 `feat/natural-budget-test-eval` 基于合并后的 PR #3 `f477d76`，本轮未申请 GPU、未读取独立测试集，也未修改 `main`。新增自然候选预算和 Probe + Budget 首次触发回放，策略摘要增加结果翻转拆分及按截断状态的 token 节省贡献。新增 `train-independent` / `predict` 的冻结探针流程，预留 GSM8K test 100 题和 MATH-500 shuffle 后的 50 题，并加入 `scripts/benchmark_probe_latency.py` 微基准。

@@ -78,6 +78,13 @@ def test_cli_end_to_end_oof_and_html(pipeline, tmp_path, cfg):
     assert frozen_artifact["mean"] and frozen_artifact["scale"]
     with pytest.raises(ValueError, match="OOF"):
         run("predict", "--input", table, "--probe", frozen, "--out", tmp_path / "frozen-oof.jsonl")
+    formal = tmp_path / "formal.json"
+    run("train-independent", "--input", table, "--feature", "linear",
+        "--formal-independent", "--out", formal)
+    formal_cfg = read_json(formal)["config"]
+    assert (formal_cfg["depth"], formal_cfg["epochs"], formal_cfg["batch_size"],
+            formal_cfg["patience"], formal_cfg["max_harmful_exit_rate"],
+            formal_cfg["hidden_dim"], formal_cfg["seed"]) == ("all", 100, 32, 10, .1, 32, 42)
     mlp = probes / "mlp_oof.jsonl"
     predictions = list(read_jsonl(mlp))
     assert len(predictions) == 20
